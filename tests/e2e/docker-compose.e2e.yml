@@ -1,0 +1,37 @@
+# End-to-end test overlay: real PostgreSQL + real n8n 3.4.1 running the real workflows, with Google,
+# OpenAI and Telegram replaced by tests/e2e/mock-server.js. Used only by tests/e2e/run.sh.
+services:
+  mock:
+    image: node:22-alpine
+    command: ["node", "/mock/mock-server.js"]
+    environment:
+      PORT: "8080"
+      E2E_GOOGLE_TOKEN: e2e-google-token
+    volumes:
+      - ./tests/e2e/mock-server.js:/mock/mock-server.js:ro
+    ports:
+      - "127.0.0.1:18080:8080"
+    networks: [backend]
+
+  postgres:
+    ports:
+      - "127.0.0.1:15432:5432"
+
+  migrate:
+    environment:
+      ASWAN_TEST_API_OVERRIDE: '{"gmail_base":"http://mock:8080/google","drive_base":"http://mock:8080/google","openai_base":"http://mock:8080/openai"}'
+
+  n8n-bootstrap:
+    depends_on:
+      mock:
+        condition: service_started
+    environment:
+      TELEGRAM_API_BASE: http://mock:8080/telegram
+      ASWAN_E2E_GOOGLE_TOKEN: e2e-google-token
+
+  n8n:
+    environment:
+      N8N_PROTOCOL: http
+      N8N_SECURE_COOKIE: "false"
+      N8N_WEBHOOK_URL: http://n8n:5678/
+      N8N_EDITOR_BASE_URL: http://localhost:5678/

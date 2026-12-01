@@ -1,0 +1,369 @@
+'use strict';
+/**
+ * End-to-end scenarios against the running stack started by tests/e2e/run.sh.
+ * Real: PostgreSQL, migrations, n8n 3.4.1, the 8 imported workflows, the credential bootstrap.
+ * Mocked: Gmail API, Drive API, OpenAI API, Telegram Bot API (tests/e2e/mock-server.js).
+ */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { execSync } = require('child_process');
+const pg = require('pg');
+const fx = require('../fixtures/gmail');
+
+const MOCK = process.env.E2E_MOCK_URL;
+const N8N = process.env.E2E_N8N_URL;
+const COMPOSE = process.env.E2E_COMPOSE;
+const OWNER = '111222333';
+const skip = !MOCK && 'run via tests/e2e/run.sh';
+
+let db;
+
+async function post(url, body) {
+  for (let i = 0; ; i++) {
+    try {
+      const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', connection: 'close' }, body: JSON.stringify(body || {}) });
+      return r.json();
+    } catch (e) {
+      if (i >= 2) throw e;
+      await new Promise((res) => setTimeout(res, 500));
+    }
+  }
+}
+async function mock(path, body) {
+  return post(`${MOCK}/__control/${path}`, body);
+}
+async function state() {
+  return post(`${MOCK}/__control/state`);
+}
+async function sent() {
+  return (await state()).telegram.sent;
+}
+async function q(sql, params) {
+  return (await db.query(sql, params)).rows;
+}
+function runWorkflow(id) {
+  execSync(`${COMPOSE} exec -T -e N8N_RUNNERS_BROKER_PORT=5690 n8n n8n execute --id ${id}`, { stdio: 'pipe', timeout: 180000 });
+}
+async function waitFor(fn, label, timeoutMs) {
+  const end = Date.now() + (timeoutMs || 150000);
+  let last;
+  while (Date.now() < end) {
+    try {
+      last = await fn();
+      if (last) return last;
+    } catch (e) { last = e; }
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  throw new Error(`timeout waiting for ${label}: ${last && last.message ? last.message : JSON.stringify(last)}`);
+}
+function keyboard(m) {
+  const rm = typeof m.reply_markup === 'string' ? JSON.parse(m.reply_markup) : m.reply_markup;
+  return rm && rm.inline_keyboard ? rm.inline_keyboard.flat() : [];
+}
+async function telegramUpdate(update) {
+  const st = await state();
+  const wh = st.telegram.webhook;
+  assert.ok(wh && wh.url, 'Telegram webhook registered by n8n');
+  const url = wh.url.replace('http://n8n:5678', N8N);
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'X-Telegram-Bot-Api-Secret-Token': wh.secret_token },
+    body: JSON.stringify(update),
+  });
+  return r.status;
+}
+let updateId = 1;
+function cmd(text, fromId) {
+  const id = Number(fromId || OWNER);
+  return { update_id: updateId++, message: { message_id: updateId, date: Math.floor(Date.now() / 1000), text, from: { id, is_bot: false, first_name: 'T' }, chat: { id, type: 'private' } } };
+}
+
+const now = () => String(Date.now());
+const mails = {
+  english: fx.message({ id: 'e2e0000000000001', subject: 'Quarterly report', from: 'John Smith <john@example.com>', internalDate: now(),
+    body: fx.textPart('text/plain', 'Hello, please find the quarterly numbers below. No action needed.') }),
+  arabicHtml: fx.message({ id: 'e2e0000000000002', subject: 'طلب اعتماد العقد', from: '"شركة برنيس" <contracts@berenice.example>', internalDate: now(),
+    parts: [
+      { mimeType: 'multipart/alternative', filename: '', headers: [], body: { size: 0 }, parts: [fx.textPart('text/html', '<p>السلام عليكم،</p><p>نرجو <b>اعتماد العقد</b> قبل يوم الخميس.</p>')] },
+      fx.attachmentPart('العقد النهائي.pdf', 'application/pdf', 52000),
+      fx.attachmentPart('الملحق (1).docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 12000),
+    ] }),
+  oneAttachment: fx.message({ id: 'e2e0000000000003', subject: 'Invoice #4411', from: 'billing@vendor.example', internalDate: now(),
+    parts: [fx.textPart('text/plain', 'Invoice attached.'), fx.attachmentPart('invoice-4411.pdf', 'application/pdf', 3000)] }),
+  long: fx.message({ id: 'e2e0000000000004', subject: 'Long newsletter', from: 'News <news@example.com>', internalDate: now(),
+    body: fx.textPart('text/plain', 'Paragraph. '.repeat(6000)) }),
+  sentByOwner: fx.message({ id: 'e2e0000000000005', subject: 'My reply', from: 'owner@example.com', labelIds: ['SENT'], internalDate: now() }),
+};
+
+// The restart test kills PostgreSQL under an open connection; without an 'error' listener pg would
+// raise an uncaught exception and fail the test file even though every test passed.
+async function connectDb() {
+  const c = new pg.Client({ connectionString: process.env.E2E_DB_URL });
+  c.on('error', () => {});
+  await c.connect();
+  return c;
+}
+
+test.before(async () => {
+  if (skip) return;
+  db = await connectDb();
+});
+test.after(async () => { if (db) await db.end(); });
+
+test('stack: 8 workflows imported and published, credentials present, webhook registered', { skip }, async () => {
+  const out = execSync(`${COMPOSE} exec -T n8n n8n list:workflow`, { encoding: 'utf8' });
+  for (const name of ['01 - Gmail Monitoring', '02 - Google Drive Monitoring', '03 - AI Email Summarization',
+    '04 - Telegram Notification Dispatcher', '05 - Daily Summary', '06 - Error Monitoring and Recovery',
+    '07 - Telegram Commands', '08 - Initial Synchronization and Recovery']) {
+    assert.ok(out.includes(name), `${name} imported`);
+  }
+  const st = await state();
+  assert.ok(st.telegram.webhook && st.telegram.webhook.secret_token, 'webhook registered with secret token');
+  const health = await fetch(`${N8N}/healthz`);
+  assert.equal(health.status, 200);
+});
+
+test('initial sync: baseline without notifying historical mail or files', { skip }, async () => {
+  // Simulate a fresh install that already has history in Gmail and Drive.
+  await mock('gmail/add', { messages: [fx.message({ id: 'hist000000000001', internalDate: String(Date.now() - 86400000) })] });
+  await mock('drive/seed', { files: [
+    { id: 'fold1', name: 'Projects', mimeType: 'application/vnd.google-apps.folder', parents: ['root'], createdTime: '2025-01-01T00:00:00Z', modifiedTime: '2025-01-01T00:00:00Z', ownedByMe: true, permissionIds: ['owner'] },
+    { id: 'doc1', name: 'Plan', mimeType: 'application/vnd.google-apps.document', parents: ['fold1'], createdTime: '2025-01-01T00:00:00Z', modifiedTime: '2025-02-01T00:00:00Z', ownedByMe: true, permissionIds: ['owner'], webViewLink: 'https://docs.google.com/document/d/doc1/edit' },
+    { id: 'sheet1', name: 'Budget', mimeType: 'application/vnd.google-apps.spreadsheet', parents: ['fold1'], createdTime: '2025-01-01T00:00:00Z', modifiedTime: '2025-02-01T00:00:00Z', ownedByMe: true, permissionIds: ['owner'] },
+    { id: 'pdf1', name: 'old.pdf', mimeType: 'application/pdf', parents: ['root'], createdTime: '2025-01-01T00:00:00Z', modifiedTime: '2025-02-01T00:00:00Z', md5Checksum: 'a1', ownedByMe: true, permissionIds: ['owner'] },
+  ] });
+  await q(`TRUNCATE aswan.gmail_messages, aswan.drive_files, aswan.drive_events, aswan.processed_events,
+           aswan.notification_deliveries, aswan.monitoring_cursors RESTART IDENTITY`);
+  runWorkflow('AswanWF08InitSy0');
+  await waitFor(async () => (await q("SELECT count(*)::int n FROM aswan.monitoring_cursors WHERE value IS NOT NULL"))[0].n === 2, 'cursors');
+  const files = await q('SELECT file_id FROM aswan.drive_files ORDER BY file_id');
+  assert.deepEqual(files.map((f) => f.file_id), ['doc1', 'fold1', 'pdf1', 'root', 'sheet1']);
+  runWorkflow('AswanWF01GmailMn');
+  runWorkflow('AswanWF02DriveMn');
+  assert.equal((await sent()).length, 0, 'no notifications for historical data');
+  assert.equal((await q('SELECT count(*)::int n FROM aswan.gmail_messages'))[0].n, 0);
+});
+
+test('gmail: new emails (English, Arabic HTML, attachments, long, sent-by-owner, duplicate history) are notified once', { skip }, async () => {
+  await mock('gmail/add', { messages: [mails.english, mails.arabicHtml, mails.oneAttachment] });
+  await mock('gmail/add', { messages: [mails.long], duplicateHistory: true });
+  await mock('gmail/add', { messages: [mails.sentByOwner] });
+  runWorkflow('AswanWF01GmailMn');
+  const msgs = await waitFor(async () => {
+    const s = await sent();
+    return s.length >= 4 ? s : null;
+  }, '4 gmail notifications');
+  assert.equal(msgs.length, 4);
+  for (const m of msgs) {
+    assert.equal(m.chat_id, OWNER);
+    assert.equal(m.parse_mode, 'HTML');
+    assert.match(m.text, /📧 <b>رسالة بريد إلكتروني جديدة<\/b>/);
+    assert.match(m.text, /فتح الرسالة في Gmail/);
+  }
+  const ar = msgs.find((m) => m.text.includes('طلب اعتماد العقد'));
+  assert.ok(ar, 'Arabic email notified');
+  assert.match(ar.text, /<b>المرسل:<\/b> شركة برنيس/);
+  assert.match(ar.text, /<b>البريد الإلكتروني:<\/b> contracts@berenice\.example/);
+  assert.match(ar.text, /<b>عدد المرفقات:<\/b> 2/);
+  assert.match(ar.text, /• العقد النهائي\.pdf/);
+  assert.match(ar.text, /• الملحق \(1\)\.docx/);
+  assert.match(ar.text, /ملخص آلي للرسالة/, 'AI summary included');
+  assert.match(ar.text, /الإجراءات المطلوبة/);
+  assert.match(ar.text, /🔴 <b>مهمة<\/b>/);
+  assert.deepEqual(keyboard(ar).map((b) => b.callback_data), ['g:e2e0000000000002']);
+  const en = msgs.find((m) => m.text.includes('Quarterly report'));
+  assert.match(en.text, /<b>عدد المرفقات:<\/b> 0/);
+  assert.ok(!en.text.includes('أسماء المرفقات'));
+  const one = msgs.find((m) => m.text.includes('Invoice #4411'));
+  assert.match(one.text, /• invoice-4411\.pdf/);
+  const long = msgs.find((m) => m.text.includes('Long newsletter'));
+  assert.ok(long.text.length < 4096, 'long email not sent in full');
+  assert.ok(!long.text.includes('Paragraph. Paragraph. Paragraph.'), 'body is not forwarded');
+  assert.ok(!msgs.some((m) => m.text.includes('My reply')), 'owner-sent mail not notified');
+
+  const rows = await q('SELECT message_id, status, ai_status, attachment_count, summary IS NOT NULL AS has_summary FROM aswan.gmail_messages ORDER BY message_id');
+  // Owner-sent mail is filtered out from the History API labels before it is even queued.
+  assert.deepEqual(rows.map((r) => [r.message_id, r.status]), [
+    ['e2e0000000000001', 'notified'], ['e2e0000000000002', 'notified'],
+    ['e2e0000000000003', 'notified'], ['e2e0000000000004', 'notified']]);
+  assert.ok(rows.filter((r) => r.status === 'notified').every((r) => r.ai_status === 'ok' && r.has_summary));
+  const cols = await q("SELECT column_name FROM information_schema.columns WHERE table_schema='aswan' AND table_name='gmail_messages' AND column_name ILIKE '%body%'");
+  assert.deepEqual(cols.map((c) => c.column_name), ['body_length'], 'email bodies are not stored');
+});
+
+test('gmail: re-running does not send duplicates', { skip }, async () => {
+  const before = (await sent()).length;
+  runWorkflow('AswanWF01GmailMn');
+  runWorkflow('AswanWF01GmailMn');
+  assert.equal((await sent()).length, before);
+  assert.equal((await q("SELECT count(*)::int n FROM aswan.notification_deliveries WHERE event_type='gmail'"))[0].n, 4);
+});
+
+test('gmail: AI unavailable still delivers the notification with a short snippet', { skip }, async () => {
+  await mock('openai/mode', { mode: 'fail' });
+  await mock('gmail/add', { messages: [fx.message({ id: 'e2e0000000000006', subject: 'Server maintenance', snippet: 'Maintenance window tonight from 1 to 3 AM.', internalDate: now(),
+    body: fx.textPart('text/plain', 'Maintenance window tonight from 1 to 3 AM.') })] });
+  const before = (await sent()).length;
+  runWorkflow('AswanWF01GmailMn');
+  const m = await waitFor(async () => (await sent()).slice(before).find((x) => x.text.includes('Server maintenance')), 'fallback notification', 200000);
+  assert.match(m.text, /الملخص الذكي غير متاح/);
+  assert.match(m.text, /Maintenance window tonight/);
+  const row = (await q("SELECT ai_status FROM aswan.gmail_messages WHERE message_id='e2e0000000000006'"))[0];
+  assert.equal(row.ai_status, 'unavailable');
+  await mock('openai/mode', { mode: 'ok' });
+});
+
+test('drive: create, modify Doc/Sheet, rename, move, share, trash, delete, new folder', { skip }, async () => {
+  const before = (await sent()).length;
+  const t = new Date().toISOString();
+  await mock('drive/change', { changes: [
+    { fileId: 'new1', file: { id: 'new1', name: 'Report.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', parents: ['fold1'], createdTime: t, modifiedTime: t, md5Checksum: 'n1', ownedByMe: true, permissionIds: ['owner'], webViewLink: 'https://docs.google.com/document/d/new1' } },
+    { fileId: 'doc1', file: { id: 'doc1', name: 'Plan', mimeType: 'application/vnd.google-apps.document', parents: ['fold1'], createdTime: '2025-01-01T00:00:00Z', modifiedTime: t, ownedByMe: true, permissionIds: ['owner'], webViewLink: 'https://docs.google.com/document/d/doc1/edit' } },
+    { fileId: 'sheet1', file: { id: 'sheet1', name: 'Budget', mimeType: 'application/vnd.google-apps.spreadsheet', parents: ['fold1'], createdTime: '2025-01-01T00:00:00Z', modifiedTime: t, ownedByMe: true, permissionIds: ['owner'] } },
+    { fileId: 'pdf1', file: { id: 'pdf1', name: 'renamed.pdf', mimeType: 'application/pdf', parents: ['root'], createdTime: '2025-01-01T00:00:00Z', modifiedTime: t, md5Checksum: 'a1', ownedByMe: true, permissionIds: ['owner'] } },
+  ] });
+  await mock('drive/change', { changes: [
+    { fileId: 'pdf1', file: { id: 'pdf1', name: 'renamed.pdf', mimeType: 'application/pdf', parents: ['fold1'], createdTime: '2025-01-01T00:00:00Z', modifiedTime: t, md5Checksum: 'a1', ownedByMe: true, permissionIds: ['owner', 'anyoneWithLink'], shared: true } },
+    { fileId: 'fold2', file: { id: 'fold2', name: 'Archive 2026', mimeType: 'application/vnd.google-apps.folder', parents: ['root'], createdTime: t, modifiedTime: t, ownedByMe: true, permissionIds: ['owner'] } },
+    { fileId: 'sheet1', removed: true },
+  ] });
+  runWorkflow('AswanWF02DriveMn');
+  const msgs = await waitFor(async () => {
+    const s = (await sent()).slice(before);
+    return s.length >= 8 ? s : null;
+  }, 'drive notifications');
+  const ops = msgs.map((m) => (m.text.match(/<b>العملية:<\/b> ([^\n]+)/) || [])[1]).sort();
+  assert.deepEqual(ops, ['إعادة تسمية', 'إنشاء ملف جديد', 'إنشاء مجلد جديد', 'تعديل', 'تعديل', 'حذف', 'مشاركة', 'نقل'].sort(),
+    `got ${JSON.stringify(ops)}`);
+  const created = msgs.find((m) => m.text.includes('Report.docx'));
+  assert.match(created.text, /📁 <b>تحديث Google Drive<\/b>/);
+  assert.match(created.text, /<b>نوع الملف:<\/b> مستند Word/);
+  assert.match(created.text, /<b>المجلد:<\/b> ملفاتي \/ Projects/);
+  assert.match(created.text, /فتح الملف على Google Drive/);
+  const moved = msgs.find((m) => /العملية:<\/b> نقل/.test(m.text));
+  assert.match(moved.text, /المجلد السابق:<\/b> ملفاتي/);
+  const deleted = msgs.find((m) => /العملية:<\/b> حذف/.test(m.text));
+  assert.match(deleted.text, /Budget/, 'deleted file keeps its last known name');
+  assert.match(deleted.text, /جدول بيانات Google/);
+  const doc = msgs.find((m) => /العملية:<\/b> تعديل/.test(m.text));
+  assert.match(doc.text, /Plan/);
+  assert.match(doc.text, /مستند Google/);
+
+  // the Sheet modification and its deletion happened before the same poll; both are recorded
+  const ev = await q('SELECT operation, count(*)::int n FROM aswan.drive_events GROUP BY operation ORDER BY operation');
+  assert.ok(ev.find((e) => e.operation === 'modified').n >= 2, 'Doc and Sheet modifications recorded');
+
+  const n = (await sent()).length;
+  runWorkflow('AswanWF02DriveMn');
+  assert.equal((await sent()).length, n, 'no duplicate Drive notifications');
+});
+
+test('telegram commands: owner gets answers, details button works', { skip }, async () => {
+  const before = (await sent()).length;
+  for (const c of ['/start', '/help', '/status', '/today', '/gmail', '/drive']) {
+    assert.equal(await telegramUpdate(cmd(c)), 200);
+  }
+  const replies = await waitFor(async () => {
+    const s = (await sent()).slice(before);
+    return s.length >= 6 ? s : null;
+  }, 'command replies', 90000);
+  const all = replies.map((r) => r.text).join('\n----\n');
+  assert.match(all, /مرحبًا بك في Aswan Berenice Project/);
+  assert.match(all, /الأوامر المتاحة/);
+  assert.match(all, /حالة النظام/);
+  assert.match(all, /🟢 <b>Gmail:/);
+  assert.match(all, /نشاط اليوم/);
+  assert.match(all, /آخر إشعارات البريد/);
+  assert.match(all, /\/g_e2e0000000000002/);
+  assert.match(all, /آخر أحداث Google Drive/);
+
+  const b2 = (await sent()).length;
+  await telegramUpdate({ update_id: updateId++, callback_query: { id: 'cbq-1', data: 'g:e2e0000000000002', from: { id: Number(OWNER), is_bot: false, first_name: 'T' }, message: { message_id: 1, chat: { id: Number(OWNER), type: 'private' } } } });
+  const det = await waitFor(async () => (await sent()).slice(b2).find((m) => m.text.includes('تفاصيل الرسالة')), 'details reply', 60000);
+  assert.match(det.text, /العقد النهائي\.pdf/);
+  assert.match(det.text, /لا يتم فتح المرفقات/);
+  await waitFor(async () => (await state()).telegram.answered.some((a) => a.callback_query_id === 'cbq-1'), 'callback answered', 30000);
+});
+
+test('telegram security: unauthorized user gets no private data, replies rate-limited', { skip }, async () => {
+  const before = (await sent()).length;
+  await telegramUpdate(cmd('/gmail', 999000111));
+  await telegramUpdate(cmd('/status', 999000111));
+  await new Promise((r) => setTimeout(r, 8000));
+  const replies = (await sent()).slice(before).filter((m) => m.chat_id === '999000111');
+  assert.equal(replies.length, 1, 'one rate-limited refusal');
+  assert.match(replies[0].text, /غير مصرح/);
+  assert.ok(!/e2e000|Quarterly|اعتماد/.test(replies[0].text), 'no private information leaked');
+  assert.equal((await q("SELECT count(*)::int n FROM aswan.unauthorized_attempts WHERE telegram_user_id='999000111'"))[0].n, 2);
+  // forged request without Telegram's secret token is rejected by n8n
+  const st = await state();
+  const r = await fetch(st.telegram.webhook.url.replace('http://n8n:5678', N8N), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(cmd('/gmail')) });
+  assert.notEqual(r.status, 200, 'request without secret token rejected');
+});
+
+test('daily summary: sent once with statistics and AI actions', { skip }, async () => {
+  await q(`SELECT aswan.merge_config('daily_summary', '{"hour": 0, "minute": 0}')`);
+  const before = (await sent()).length;
+  runWorkflow('AswanWF05Daily00');
+  const m = await waitFor(async () => (await sent()).slice(before).find((x) => x.text.includes('الملخص اليومي')), 'daily summary', 60000);
+  assert.match(m.text, /الرسائل الجديدة: 5/);
+  assert.match(m.text, /الرسائل المهمة: 1/);
+  assert.match(m.text, /رسائل بمرفقات: 2/);
+  assert.match(m.text, /ملفات جديدة: 2/);
+  assert.match(m.text, /ملفات معدلة: 2/);
+  assert.match(m.text, /ملفات محذوفة: 1/);
+  assert.match(m.text, /1\. مراجعة الطلب والرد عليه/);
+  runWorkflow('AswanWF05Daily00');
+  assert.equal((await sent()).filter((x) => x.text.includes('الملخص اليومي')).length, 1, 'sent once per day');
+});
+
+test('telegram failure: notification is kept and retried, not lost', { skip }, async () => {
+  await mock('telegram/fail', { count: 10 });
+  await mock('gmail/add', { messages: [fx.message({ id: 'e2e0000000000007', subject: 'Retry me', internalDate: now() })] });
+  runWorkflow('AswanWF01GmailMn');
+  await waitFor(async () => (await q("SELECT status FROM aswan.gmail_messages WHERE message_id='e2e0000000000007'"))[0].status === 'failed', 'stored as failed');
+  await mock('telegram/fail', { count: 0 });
+  await q("UPDATE aswan.gmail_messages SET next_attempt_at = now() WHERE message_id='e2e0000000000007'");
+  runWorkflow('AswanWF01GmailMn');
+  await waitFor(async () => (await sent()).some((m) => m.text.includes('Retry me')), 'delivered after retry');
+  assert.equal((await q("SELECT status FROM aswan.gmail_messages WHERE message_id='e2e0000000000007'"))[0].status, 'notified');
+});
+
+test('restart recovery: n8n and PostgreSQL restart without losing state or re-sending', { skip }, async () => {
+  const before = (await sent()).length;
+  execSync(`${COMPOSE} restart postgres n8n`, { stdio: 'pipe', timeout: 240000 });
+  await waitFor(async () => (await fetch(`${N8N}/healthz`)).status === 200, 'n8n healthy', 180000);
+  await db.end().catch(() => {});
+  await waitFor(async () => { db = await connectDb(); return true; }, 'db reconnect', 60000);
+  await mock('gmail/add', { messages: [fx.message({ id: 'e2e0000000000008', subject: 'After restart', internalDate: now() })] });
+  runWorkflow('AswanWF01GmailMn');
+  await waitFor(async () => (await sent()).some((m) => m.text.includes('After restart')), 'post-restart notification');
+  const after = (await sent()).slice(before);
+  assert.equal(after.filter((m) => m.text.includes('رسالة بريد إلكتروني جديدة')).length, 1, 'only the new email after restart');
+});
+
+test('gmail recovery: expired historyId falls back to a time-based backfill without duplicates', { skip }, async () => {
+  const before = (await sent()).length;
+  await mock('gmail/expire');
+  await mock('gmail/add', { messages: [fx.message({ id: 'e2e0000000000009', subject: 'During outage', internalDate: now() })] });
+  runWorkflow('AswanWF01GmailMn'); // 404 -> calls 08 recover_gmail
+  runWorkflow('AswanWF01GmailMn'); // processes the recovered queue
+  await waitFor(async () => (await sent()).some((m) => m.text.includes('During outage')), 'recovered email notified');
+  const newOnes = (await sent()).slice(before).filter((m) => m.text.includes('رسالة بريد إلكتروني جديدة'));
+  assert.equal(newOnes.length, 1, 'older emails were not re-sent');
+  const src = (await q("SELECT source FROM aswan.gmail_messages WHERE message_id='e2e0000000000009'"))[0].source;
+  assert.equal(src, 'recovery');
+});
+
+test('error monitoring: revoked Google access produces an Arabic owner alert', { skip }, async () => {
+  const before = (await sent()).length;
+  await mock('gmail/mode', { mode: 'scope_revoked' });
+  // Error workflows run for production (scheduled) executions: wait for the next minute tick.
+  const alert = await waitFor(async () => (await sent()).slice(before).find((m) => m.text.includes('تنبيه')), 'error alert', 200000);
+  assert.match(alert.text, /تفويض Google/);
+  assert.match(alert.text, /01 - Gmail Monitoring/);
+  assert.ok(!alert.text.includes('e2e-google-token'), 'token not leaked in alert');
+  const errs = await q("SELECT severity, service FROM aswan.workflow_errors WHERE workflow_name = '01 - Gmail Monitoring'");
+  assert.ok(errs.some((e) => e.severity === 'critical' && e.service === 'google'));
+  await mock('gmail/mode', { mode: 'ok' });
+});

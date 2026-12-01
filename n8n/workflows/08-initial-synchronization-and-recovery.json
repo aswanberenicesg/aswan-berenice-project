@@ -1,0 +1,1023 @@
+{
+  "id": "AswanWF08InitSy0",
+  "name": "08 - Initial Synchronization and Recovery",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 08 - Initial Synchronization and Recovery\nModes (input item { mode }):\n- init_all / init_gmail / init_drive: first-time baseline. Gmail stores the current historyId (and, if\n  gmail.start_from is set, queues mail received since that date). Drive stores a start page token and a\n  silent snapshot of all files. No historical notifications are sent.\n- recover_gmail: historyId expired → new cursor + queue mail since the last successful run (dedupe prevents repeats).\n- recover_drive: page token invalid → new token + reconcile snapshot vs. full listing.\n- reconcile (daily 03:30): catch anything missed by 01/02, then purge old data.",
+        "width": 700,
+        "height": 260,
+        "color": 7
+      },
+      "id": "82657819-b29f-42b8-ae9c-2cabba273461",
+      "name": "About",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -600
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "2eb68df1-3bb6-4aba-a8d4-4e2336b86aef",
+      "name": "Run manually",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        240,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{ json: { mode: 'init_all' } }];\n"
+      },
+      "id": "38a670d8-d16b-4324-a904-6fd5179bb94c",
+      "name": "Manual mode",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "inputSource": "passthrough"
+      },
+      "id": "f21ed310-913f-477b-a950-3bd23b344cb3",
+      "name": "When called",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "30 3 * * *"
+            }
+          ]
+        }
+      },
+      "id": "687f933a-782d-4af3-a134-e20aa523a3de",
+      "name": "Daily reconciliation 03:30",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{ json: { mode: 'reconcile' } }];\n"
+      },
+      "id": "a75de46c-ef32-4604-a68d-83358b955714",
+      "name": "Reconcile mode",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT aswan.run_context('gmail_history_id') AS g, aswan.run_context('drive_page_token') AS d;",
+        "options": {}
+      },
+      "id": "a2b302db-d63f-40e3-ab31-6819af8a7472",
+      "name": "Load context",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        480,
+        0
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "AswanCredPg00001",
+          "name": "Aswan Postgres"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "jsCode": "const trig = (() => {\n  for (const n of ['Manual mode', 'When called', 'Reconcile mode']) {\n    try { const it = $(n).first(); if (it && it.json && it.json.mode) return it.json.mode; } catch (e) { /* node did not run */ }\n  }\n  return 'init_all';\n})();\nconst ctx = $input.first().json;\nconst g = ctx.g || {};\nconst d = ctx.d || {};\nconst cfg = g.cfg || {};\nconst now = Date.now();\nconst plan = { mode: trig, do_gmail: false, gmail_since: null, gmail_source: 'backfill', gmail_reset_cursor: true,\n               do_drive: false, drive_mode: 'init', purge: false, now: new Date(now).toISOString() };\nconst startFrom = cfg.gmail && cfg.gmail.start_from ? Date.parse(cfg.gmail.start_from) : NaN;\nif ((trig === 'init_all' || trig === 'init_gmail') && !g.cursor) {\n  plan.do_gmail = true;\n  plan.gmail_since = Number.isNaN(startFrom) ? null : Math.floor(startFrom / 1000);\n}\nif (trig === 'recover_gmail') {\n  plan.do_gmail = true;\n  plan.gmail_source = 'recovery';\n  const last = g.last_success_at ? Date.parse(g.last_success_at) : now - 86400000;\n  plan.gmail_since = Math.floor(last / 1000) - 3600;\n}\nif (trig === 'reconcile' && g.cursor) {\n  plan.do_gmail = true;\n  plan.gmail_source = 'reconcile';\n  plan.gmail_reset_cursor = false;\n  const baseline = g.meta && g.meta.baseline_at ? Date.parse(g.meta.baseline_at) : now;\n  plan.gmail_since = Math.floor(Math.max(baseline, now - 2 * 86400000) / 1000);\n}\nif ((trig === 'init_all' || trig === 'init_drive') && !d.cursor) { plan.do_drive = true; plan.drive_mode = 'init'; }\nif (trig === 'recover_drive') { plan.do_drive = true; plan.drive_mode = 'reconcile_reset'; }\nif (trig === 'reconcile' && d.cursor) { plan.do_drive = true; plan.drive_mode = 'reconcile'; }\nplan.purge = trig === 'reconcile';\nplan.api = cfg.api;\nreturn [{ json: plan }];\n"
+      },
+      "id": "b23f19eb-0090-410d-a315-0d98fe6b3c7d",
+      "name": "Plan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "abe5089c-8167-4091-a192-6c884233b579",
+              "leftValue": "={{ $json.do_gmail }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "5147d9af-1ed4-4188-afac-d74799c59af7",
+      "name": "Gmail sync needed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        960,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $('Plan').first().json.api.gmail_base }}/gmail/v1/users/me/profile",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleOAuth2Api",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "99864e62-93ad-45e9-a90d-022c41f1a5ac",
+      "name": "Get Gmail profile",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1200,
+        0
+      ],
+      "credentials": {
+        "googleOAuth2Api": {
+          "id": "AswanCredGoogle1",
+          "name": "Aswan Google OAuth2"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "87d72992-61f3-4f33-aaf8-e3b2def1c952",
+              "leftValue": "={{ $('Plan').first().json.gmail_since !== null }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "2cad7327-424e-486c-ace6-85e374ba99de",
+      "name": "Backfill needed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1440,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $('Plan').first().json.api.gmail_base }}/gmail/v1/users/me/messages",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "q",
+              "value": "={{ 'after:' + $('Plan').first().json.gmail_since + ' -in:sent -in:drafts -in:chats' }}"
+            },
+            {
+              "name": "maxResults",
+              "value": "500"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000,
+          "pagination": {
+            "pagination": {
+              "paginationMode": "updateAParameterInEachRequest",
+              "parameters": {
+                "parameters": [
+                  {
+                    "type": "qs",
+                    "name": "pageToken",
+                    "value": "={{ $response.body.nextPageToken }}"
+                  }
+                ]
+              },
+              "paginationCompleteWhen": "other",
+              "completeExpression": "={{ !$response.body.nextPageToken }}",
+              "limitPagesFetched": true,
+              "maxRequests": 20,
+              "requestInterval": 100
+            }
+          }
+        }
+      },
+      "id": "b2e4cc6b-6a6b-46ae-a920-dfb85fbb996e",
+      "name": "List messages since",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1680,
+        0
+      ],
+      "credentials": {
+        "googleOAuth2Api": {
+          "id": "AswanCredGoogle1",
+          "name": "Aswan Google OAuth2"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "jsCode": "// ---- bundled from src/ by scripts/build-workflows.js (do not edit here; edit src/ and rebuild)\nconst __defs = {};\nconst __cache = {};\nfunction __aswan(id) {\n  if (__cache[id]) return __cache[id].exports;\n  const module = { exports: {} };\n  __cache[id] = module;\n  __defs[id](module, module.exports);\n  return module.exports;\n}\n__defs[\"gmail/history\"] = function (module, exports) {\n/** Helpers for the Gmail History API and messages.list based backfill/reconciliation. */\n\nfunction bigger(a, b) {\n  if (a === null || a === undefined) return b;\n  if (b === null || b === undefined) return a;\n  try { return BigInt(a) >= BigInt(b) ? String(a) : String(b); } catch (e) { return String(a); }\n}\n\n/**\n * Collect message ids added since the cursor across all pages of users.history.list.\n * Returns ids in arrival order (deduplicated) and the newest mailbox historyId.\n */\nfunction extractAddedMessages(pages) {\n  const seen = new Set();\n  const ids = [];\n  let historyId = null;\n  for (const page of pages || []) {\n    if (!page) continue;\n    historyId = bigger(historyId, page.historyId);\n    for (const h of page.history || []) {\n      for (const added of h.messagesAdded || []) {\n        const m = added && added.message;\n        if (!m || !m.id || seen.has(m.id)) continue;\n        const labels = m.labelIds || [];\n        // Skip drafts and owner-sent mail early; final filtering happens after fetch.\n        if (labels.includes('DRAFT')) continue;\n        if (labels.includes('SENT') && !labels.includes('INBOX')) continue;\n        seen.add(m.id);\n        ids.push(m.id);\n      }\n    }\n  }\n  return { messageIds: ids, historyId };\n}\n\n/** Collect ids from paginated users.messages.list responses. */\nfunction extractListedMessages(pages) {\n  const seen = new Set();\n  const ids = [];\n  for (const page of pages || []) {\n    for (const m of (page && page.messages) || []) {\n      if (m && m.id && !seen.has(m.id)) {\n        seen.add(m.id);\n        ids.push(m.id);\n      }\n    }\n  }\n  // messages.list returns newest first; notify oldest first.\n  return ids.reverse();\n}\n\n/** Gmail search query for messages received after `sinceEpochSeconds`. */\nfunction buildListQuery(sinceEpochSeconds, cfg) {\n  const parts = [`after:${Math.floor(Number(sinceEpochSeconds))}`, '-in:sent', '-in:drafts', '-in:chats'];\n  if (cfg && cfg.include_spam) parts.push('in:anywhere');\n  return parts.join(' ');\n}\n\n/** Classify a Gmail API error response for the history call. */\nfunction classifyHistoryError(statusCode, body) {\n  const code = Number(statusCode);\n  const reason = JSON.stringify(body || {}).toLowerCase();\n  if (code === 404) return 'history_expired';\n  if (code === 401 || reason.includes('invalid_grant') || reason.includes('unauthenticated')\n    || reason.includes('insufficient authentication scopes') || reason.includes('access_token_scope_insufficient')) return 'auth';\n  if (code === 429 || reason.includes('ratelimitexceeded') || reason.includes('userratelimitexceeded')) return 'rate_limit';\n  if (code === 403) return 'forbidden';\n  if (code >= 500) return 'server';\n  return 'unknown';\n}\n\nmodule.exports = { extractAddedMessages, extractListedMessages, buildListQuery, classifyHistoryError, bigger };\n\n};\n// ---- end of bundle\n\nconst history = __aswan('gmail/history');\nreturn [{ json: { ids: history.extractListedMessages($input.all().map((i) => i.json)) } }];\n"
+      },
+      "id": "24c4ab7d-1af1-4284-a969-2985211e9240",
+      "name": "Collect message ids",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1920,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{ json: { ids: [] } }];\n"
+      },
+      "id": "87c09d78-9b2d-4967-a49c-0c5ce193af36",
+      "name": "No backfill",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1680,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const plan = $('Plan').first().json;\nconst profile = $('Get Gmail profile').first().json;\nconst p = { ids: $input.first().json.ids || [], source: plan.gmail_source };\nif (plan.gmail_reset_cursor) {\n  p.history_id = String(profile.historyId);\n  p.meta = plan.gmail_source === 'backfill' ? { baseline_at: plan.now } : { recovered_at: plan.now };\n}\nreturn [{ json: p }];\n"
+      },
+      "id": "ab6af161-f364-4f9d-a433-a9ff3e5e6a4e",
+      "name": "Gmail baseline",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2160,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT aswan.gmail_enqueue($1::jsonb) AS r;",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify($json) }}"
+        }
+      },
+      "id": "6e2593a9-d56f-4688-a298-541bd7e7bf61",
+      "name": "Save Gmail baseline",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2400,
+        0
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "AswanCredPg00001",
+          "name": "Aswan Postgres"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "446b60e4-8b59-47f4-a301-d75a9a4d884f",
+              "leftValue": "={{ $json.do_drive }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "ef801f1c-65dd-43a2-a961-ae3e75e274a6",
+      "name": "Drive sync needed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        960,
+        600
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $('Plan').first().json.api.drive_base }}/drive/v3/changes/startPageToken",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "supportsAllDrives",
+              "value": "true"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "6b260dbe-7510-472a-a9ef-3ac9e4d257eb",
+      "name": "Get start page token",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1200,
+        600
+      ],
+      "credentials": {
+        "googleOAuth2Api": {
+          "id": "AswanCredGoogle1",
+          "name": "Aswan Google OAuth2"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $('Plan').first().json.api.drive_base }}/drive/v3/files/root",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "fields",
+              "value": "id,name"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "93a5673f-80ca-43ab-a574-5764453e1564",
+      "name": "Get root folder",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1440,
+        600
+      ],
+      "credentials": {
+        "googleOAuth2Api": {
+          "id": "AswanCredGoogle1",
+          "name": "Aswan Google OAuth2"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $('Plan').first().json.api.drive_base }}/drive/v3/files",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "pageSize",
+              "value": "1000"
+            },
+            {
+              "name": "spaces",
+              "value": "drive"
+            },
+            {
+              "name": "corpora",
+              "value": "user"
+            },
+            {
+              "name": "supportsAllDrives",
+              "value": "true"
+            },
+            {
+              "name": "includeItemsFromAllDrives",
+              "value": "false"
+            },
+            {
+              "name": "fields",
+              "value": "nextPageToken,files(id,name,mimeType,parents,trashed,explicitlyTrashed,createdTime,modifiedTime,version,md5Checksum,headRevisionId,shared,ownedByMe,webViewLink,permissionIds,lastModifyingUser(displayName,emailAddress),size)"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 60000,
+          "pagination": {
+            "pagination": {
+              "paginationMode": "updateAParameterInEachRequest",
+              "parameters": {
+                "parameters": [
+                  {
+                    "type": "qs",
+                    "name": "pageToken",
+                    "value": "={{ $response.body.nextPageToken }}"
+                  }
+                ]
+              },
+              "paginationCompleteWhen": "other",
+              "completeExpression": "={{ !$response.body.nextPageToken }}",
+              "limitPagesFetched": true,
+              "maxRequests": 200,
+              "requestInterval": 100
+            }
+          }
+        }
+      },
+      "id": "c41120ff-c4e2-4ca6-a20c-1aaee15d2ab2",
+      "name": "List all files",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1680,
+        600
+      ],
+      "credentials": {
+        "googleOAuth2Api": {
+          "id": "AswanCredGoogle1",
+          "name": "Aswan Google OAuth2"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "jsCode": "// ---- bundled from src/ by scripts/build-workflows.js (do not edit here; edit src/ and rebuild)\nconst __defs = {};\nconst __cache = {};\nfunction __aswan(id) {\n  if (__cache[id]) return __cache[id].exports;\n  const module = { exports: {} };\n  __cache[id] = module;\n  __defs[id](module, module.exports);\n  return module.exports;\n}\n__defs[\"drive/classify\"] = function (module, exports) {\n/**\n * Google Drive change classification.\n *\n * The Drive Changes API reports THAT a file changed and its CURRENT metadata, not what\n * changed. We compare the current metadata with the snapshot stored in PostgreSQL to\n * derive the operation (created / modified / renamed / moved / trashed / restored /\n * deleted / shared / permissions_changed / folder_created / folder_renamed / added).\n * Several edits between two polls collapse into one change; see docs/limitations.md.\n */\n\nconst FOLDER_MIME = 'application/vnd.google-apps.folder';\n\n/** Fields requested from the Drive API for every file. Keep in sync with workflows. */\nconst FILE_FIELDS = 'id,name,mimeType,parents,trashed,explicitlyTrashed,createdTime,modifiedTime,version,md5Checksum,headRevisionId,shared,ownedByMe,webViewLink,permissionIds,lastModifyingUser(displayName,emailAddress),size';\nconst CHANGE_FIELDS = `nextPageToken,newStartPageToken,changes(changeType,removed,fileId,time,file(${FILE_FIELDS}))`;\nconst LIST_FIELDS = `nextPageToken,files(${FILE_FIELDS})`;\n\nfunction sortedUnique(arr) {\n  return Array.from(new Set((arr || []).map(String))).sort();\n}\n\n/** Normalize a Drive API File resource into the snapshot shape stored in the DB. */\nfunction normalizeFile(file) {\n  if (!file || !file.id) return null;\n  const lm = file.lastModifyingUser || {};\n  return {\n    file_id: file.id,\n    name: file.name || '',\n    mime_type: file.mimeType || 'application/octet-stream',\n    is_folder: file.mimeType === FOLDER_MIME,\n    parents: sortedUnique(file.parents),\n    trashed: file.trashed === true,\n    created_time: file.createdTime || null,\n    modified_time: file.modifiedTime || null,\n    version: file.version != null ? String(file.version) : null,\n    md5: file.md5Checksum || null,\n    head_revision_id: file.headRevisionId || null,\n    shared: file.shared === true,\n    owned_by_me: file.ownedByMe !== false,\n    web_view_link: file.webViewLink || `https://drive.google.com/open?id=${encodeURIComponent(file.id)}`,\n    permission_ids: Array.isArray(file.permissionIds) ? sortedUnique(file.permissionIds) : null,\n    last_modifier_name: lm.displayName || null,\n    last_modifier_email: lm.emailAddress || null,\n    size: file.size != null ? String(file.size) : null,\n  };\n}\n\n/** Normalize one Drive Change resource. Shared-drive (changeType=drive) entries are ignored. */\nfunction normalizeChange(change) {\n  if (!change) return null;\n  if (change.changeType && change.changeType !== 'file') return null;\n  const fileId = change.fileId || (change.file && change.file.id);\n  if (!fileId) return null;\n  return {\n    file_id: fileId,\n    removed: change.removed === true || !change.file,\n    time: change.time || null,\n    file: change.removed ? null : normalizeFile(change.file),\n  };\n}\n\nfunction sameArray(a, b) {\n  if (!a || !b) return a === b;\n  if (a.length !== b.length) return false;\n  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;\n  return true;\n}\n\nfunction ms(v) {\n  const t = v ? Date.parse(v) : NaN;\n  return Number.isNaN(t) ? null : t;\n}\n\nfunction makeEvent(op, cur, prev, change, source, extra) {\n  const base = cur || prev;\n  const stampSource = op === 'deleted' ? change.time || (prev && prev.modified_time)\n    : (cur && cur.modified_time) || change.time;\n  let stamp = stampSource || 'na';\n  if (op === 'shared' || op === 'permissions_changed') stamp = (cur.permission_ids || []).join('.') || stamp;\n  if (op === 'moved' || op === 'renamed' || op === 'folder_renamed') {\n    stamp = `${stamp}|${op === 'moved' ? (cur.parents || []).join('.') : cur.name}`;\n  }\n  return Object.assign({\n    event_key: `drive:${base.file_id}:${op}:${stamp}`,\n    file_id: base.file_id,\n    operation: op,\n    file_name: base.name,\n    mime_type: base.mime_type,\n    is_folder: base.is_folder,\n    parents: base.parents || [],\n    previous_name: null,\n    previous_parents: null,\n    modified_time: base.modified_time,\n    change_time: change.time || null,\n    actor_name: cur ? cur.last_modifier_name : null,\n    actor_email: cur ? cur.last_modifier_email : null,\n    web_view_link: base.web_view_link,\n    source: source || 'changes',\n  }, extra || {});\n}\n\n/**\n * Classify one normalized change against the previous snapshot.\n * @param {object} change   normalized change ({file_id, removed, time, file})\n * @param {object|null} prev previous snapshot row (may include deleted_at)\n * @param {object} [ctx]     {baselineAt: ISO time monitoring started, source}\n * @returns {{events: object[], snapshot: object|null, tombstone: boolean}}\n */\nfunction classifyChange(change, prev, ctx) {\n  const c = ctx || {};\n  const source = c.source || 'changes';\n  const events = [];\n  const prevLive = prev && !prev.deleted_at ? prev : null;\n\n  if (change.removed) {\n    if (prevLive && !c.isRoot) events.push(makeEvent('deleted', null, prevLive, change, source));\n    return { events, snapshot: null, tombstone: !!prevLive };\n  }\n\n  const cur = change.file;\n  if (!cur) return { events, snapshot: null, tombstone: false };\n\n  if (!prevLive) {\n    if (cur.trashed) return { events, snapshot: cur, tombstone: false };\n    const baseline = ms(c.baselineAt);\n    const created = ms(cur.created_time);\n    const existedBefore = baseline !== null && created !== null && created < baseline;\n    let op;\n    if (prev && prev.deleted_at) op = 'added';\n    else if (!existedBefore) op = cur.is_folder ? 'folder_created' : 'created';\n    else if (!cur.owned_by_me) op = 'added';\n    else op = 'modified';\n    if (op === 'modified' && cur.is_folder) return { events, snapshot: cur, tombstone: false };\n    events.push(makeEvent(op, cur, null, change, source));\n    return { events, snapshot: cur, tombstone: false };\n  }\n\n  // Trash state changes take precedence: other diffs are usually side effects.\n  if (cur.trashed && !prevLive.trashed) {\n    events.push(makeEvent('trashed', cur, prevLive, change, source));\n    return { events, snapshot: cur, tombstone: false };\n  }\n  if (!cur.trashed && prevLive.trashed) {\n    events.push(makeEvent('restored', cur, prevLive, change, source));\n    return { events, snapshot: cur, tombstone: false };\n  }\n  if (cur.trashed) return { events, snapshot: cur, tombstone: false };\n\n  if (cur.name !== prevLive.name) {\n    events.push(makeEvent(cur.is_folder ? 'folder_renamed' : 'renamed', cur, prevLive, change, source,\n      { previous_name: prevLive.name }));\n  }\n  if (!sameArray(cur.parents, prevLive.parents) && (prevLive.parents || []).length + (cur.parents || []).length > 0) {\n    events.push(makeEvent('moved', cur, prevLive, change, source, { previous_parents: prevLive.parents || [] }));\n  }\n  if (prevLive.permission_ids && cur.permission_ids && !sameArray(cur.permission_ids, prevLive.permission_ids)) {\n    const before = new Set(prevLive.permission_ids);\n    const added = cur.permission_ids.filter((p) => !before.has(p));\n    events.push(makeEvent(added.length ? 'shared' : 'permissions_changed', cur, prevLive, change, source,\n      { details: { added_permissions: added.length, removed_permissions: prevLive.permission_ids.filter((p) => !cur.permission_ids.includes(p)).length } }));\n  } else if (cur.shared && !prevLive.shared) {\n    // permissionIds not visible (e.g. file owned by someone else): fall back to the shared flag.\n    events.push(makeEvent('shared', cur, prevLive, change, source));\n  }\n\n  if (!cur.is_folder) {\n    const contentChanged =\n      (cur.md5 && prevLive.md5 && cur.md5 !== prevLive.md5) ||\n      (cur.head_revision_id && prevLive.head_revision_id && cur.head_revision_id !== prevLive.head_revision_id);\n    const newer = ms(cur.modified_time) !== null && ms(prevLive.modified_time) !== null &&\n      ms(cur.modified_time) > ms(prevLive.modified_time);\n    // Binary files expose a checksum/revision: trust it. Google Docs/Sheets/Slides have\n    // neither, so a newer modifiedTime with no other detected change means \"modified\".\n    const comparable = (cur.md5 || cur.head_revision_id) && (prevLive.md5 || prevLive.head_revision_id);\n    if (contentChanged || (!comparable && newer && events.length === 0)) {\n      events.push(makeEvent('modified', cur, prevLive, change, source));\n    }\n  }\n  return { events, snapshot: cur, tombstone: false };\n}\n\n/**\n * Classify a batch of normalized changes. Later changes for the same file see the\n * snapshot produced by earlier ones.\n * @param {object[]} changes\n * @param {Object<string, object>} snapshots map file_id -> snapshot\n * @param {object} ctx {baselineAt, rootId, source}\n */\nfunction classifyBatch(changes, snapshots, ctx) {\n  const c = ctx || {};\n  const state = Object.assign({}, snapshots || {});\n  const events = [];\n  const upserts = {};\n  const tombstones = new Set();\n  for (const ch of changes) {\n    if (!ch) continue;\n    const prev = state[ch.file_id] || null;\n    const r = classifyChange(ch, prev, Object.assign({}, c, { isRoot: ch.file_id === c.rootId }));\n    events.push(...r.events);\n    if (r.snapshot) {\n      state[ch.file_id] = r.snapshot;\n      upserts[ch.file_id] = r.snapshot;\n      tombstones.delete(ch.file_id);\n    } else if (r.tombstone) {\n      state[ch.file_id] = Object.assign({}, prev, { deleted_at: ch.time || new Date().toISOString() });\n      tombstones.add(ch.file_id);\n      delete upserts[ch.file_id];\n    }\n  }\n  const seen = new Set();\n  const unique = events.filter((e) => (seen.has(e.event_key) ? false : (seen.add(e.event_key), true)));\n  return { events: unique, snapshots: Object.values(upserts), tombstones: Array.from(tombstones) };\n}\n\n/**\n * Periodic reconciliation: turn a complete files.list listing into synthetic changes,\n * including removals for snapshot files that no longer appear.\n */\nfunction reconcileListing(listedFiles, snapshotIds, ctx) {\n  const c = ctx || {};\n  const now = c.now || new Date().toISOString();\n  const changes = [];\n  const present = new Set();\n  for (const f of listedFiles || []) {\n    const n = normalizeFile(f);\n    if (!n) continue;\n    present.add(n.file_id);\n    changes.push({ file_id: n.file_id, removed: false, time: n.modified_time || now, file: n });\n  }\n  for (const id of snapshotIds || []) {\n    if (!present.has(id) && id !== c.rootId) changes.push({ file_id: id, removed: true, time: now, file: null });\n  }\n  return changes;\n}\n\nconst MIME_LABELS = {\n  'application/vnd.google-apps.document': 'مستند Google',\n  'application/vnd.google-apps.spreadsheet': 'جدول بيانات Google',\n  'application/vnd.google-apps.presentation': 'عرض تقديمي Google',\n  'application/vnd.google-apps.form': 'نموذج Google',\n  'application/vnd.google-apps.drawing': 'رسم Google',\n  'application/vnd.google-apps.folder': 'مجلد',\n  'application/vnd.google-apps.shortcut': 'اختصار',\n  'application/pdf': 'ملف PDF',\n  'application/msword': 'مستند Word',\n  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'مستند Word',\n  'application/vnd.ms-excel': 'جدول Excel',\n  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'جدول Excel',\n  'application/vnd.ms-powerpoint': 'عرض PowerPoint',\n  'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'عرض PowerPoint',\n  'text/plain': 'ملف نصي',\n  'text/csv': 'ملف CSV',\n  'application/zip': 'ملف مضغوط',\n  'application/x-rar-compressed': 'ملف مضغوط',\n};\n\nfunction mimeLabel(mime) {\n  if (!mime) return 'غير معروف';\n  if (MIME_LABELS[mime]) return MIME_LABELS[mime];\n  if (mime.startsWith('image/')) return 'صورة';\n  if (mime.startsWith('video/')) return 'فيديو';\n  if (mime.startsWith('audio/')) return 'ملف صوتي';\n  if (mime.startsWith('text/')) return 'ملف نصي';\n  if (mime.startsWith('application/vnd.google-apps.')) return 'ملف Google';\n  return mime;\n}\n\nconst OPERATION_LABELS = {\n  created: 'إنشاء ملف جديد',\n  folder_created: 'إنشاء مجلد جديد',\n  modified: 'تعديل',\n  renamed: 'إعادة تسمية',\n  folder_renamed: 'إعادة تسمية مجلد',\n  moved: 'نقل',\n  trashed: 'نقل إلى سلة المهملات',\n  restored: 'استعادة من سلة المهملات',\n  deleted: 'حذف',\n  shared: 'مشاركة',\n  permissions_changed: 'تغيير الصلاحيات',\n  added: 'إضافة (تمت مشاركته معك)',\n};\n\nfunction operationLabel(op) {\n  return OPERATION_LABELS[op] || op;\n}\n\nmodule.exports = {\n  FOLDER_MIME, FILE_FIELDS, CHANGE_FIELDS, LIST_FIELDS,\n  normalizeFile, normalizeChange, classifyChange, classifyBatch, reconcileListing,\n  mimeLabel, operationLabel, OPERATION_LABELS,\n};\n\n};\n// ---- end of bundle\n\nconst d = __aswan('drive/classify');\nconst plan = $('Plan').first().json;\nconst files = [];\nfor (const page of $input.all()) for (const f of page.json.files || []) files.push(f);\nconst root = $('Get root folder').first().json;\nconst token = $('Get start page token').first().json.startPageToken;\nreturn [{ json: {\n  drive_mode: plan.drive_mode,\n  token, root: { file_id: root.id, name: root.name },\n  listing: files,\n  files: files.map(d.normalizeFile).filter(Boolean),\n  file_ids: files.map((f) => f.id),\n  baseline_at: plan.now,\n} }];\n"
+      },
+      "id": "3ee9c5b2-6fd6-43e6-aed2-e34dcc6c2f0f",
+      "name": "Build snapshot",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1920,
+        600
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "97c32dc4-c4fd-4674-a72d-aeeba68fbe72",
+              "leftValue": "={{ $json.drive_mode === 'init' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "6477fd27-8ade-4d18-a5c8-e5c833b23895",
+      "name": "First baseline?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2160,
+        600
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT aswan.drive_init($1::jsonb) AS r;",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify({ token: $json.token, root: $json.root, files: $json.files, baseline_at: $json.baseline_at }) }}"
+        }
+      },
+      "id": "b9727dc1-e89c-4bca-ab6d-ef51d752c1d8",
+      "name": "Save Drive baseline",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2400,
+        600
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "AswanCredPg00001",
+          "name": "Aswan Postgres"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT aswan.drive_snapshots(jsonb_build_object('file_ids', aswan.drive_all_ids() || $1::jsonb)) AS r, aswan.drive_all_ids() AS known;",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify($json.file_ids) }}"
+        }
+      },
+      "id": "ea03c722-a84c-49c0-af6b-28286b9de17f",
+      "name": "Load all snapshots",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2400,
+        800
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "AswanCredPg00001",
+          "name": "Aswan Postgres"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "// ---- bundled from src/ by scripts/build-workflows.js (do not edit here; edit src/ and rebuild)\nconst __defs = {};\nconst __cache = {};\nfunction __aswan(id) {\n  if (__cache[id]) return __cache[id].exports;\n  const module = { exports: {} };\n  __cache[id] = module;\n  __defs[id](module, module.exports);\n  return module.exports;\n}\n__defs[\"drive/classify\"] = function (module, exports) {\n/**\n * Google Drive change classification.\n *\n * The Drive Changes API reports THAT a file changed and its CURRENT metadata, not what\n * changed. We compare the current metadata with the snapshot stored in PostgreSQL to\n * derive the operation (created / modified / renamed / moved / trashed / restored /\n * deleted / shared / permissions_changed / folder_created / folder_renamed / added).\n * Several edits between two polls collapse into one change; see docs/limitations.md.\n */\n\nconst FOLDER_MIME = 'application/vnd.google-apps.folder';\n\n/** Fields requested from the Drive API for every file. Keep in sync with workflows. */\nconst FILE_FIELDS = 'id,name,mimeType,parents,trashed,explicitlyTrashed,createdTime,modifiedTime,version,md5Checksum,headRevisionId,shared,ownedByMe,webViewLink,permissionIds,lastModifyingUser(displayName,emailAddress),size';\nconst CHANGE_FIELDS = `nextPageToken,newStartPageToken,changes(changeType,removed,fileId,time,file(${FILE_FIELDS}))`;\nconst LIST_FIELDS = `nextPageToken,files(${FILE_FIELDS})`;\n\nfunction sortedUnique(arr) {\n  return Array.from(new Set((arr || []).map(String))).sort();\n}\n\n/** Normalize a Drive API File resource into the snapshot shape stored in the DB. */\nfunction normalizeFile(file) {\n  if (!file || !file.id) return null;\n  const lm = file.lastModifyingUser || {};\n  return {\n    file_id: file.id,\n    name: file.name || '',\n    mime_type: file.mimeType || 'application/octet-stream',\n    is_folder: file.mimeType === FOLDER_MIME,\n    parents: sortedUnique(file.parents),\n    trashed: file.trashed === true,\n    created_time: file.createdTime || null,\n    modified_time: file.modifiedTime || null,\n    version: file.version != null ? String(file.version) : null,\n    md5: file.md5Checksum || null,\n    head_revision_id: file.headRevisionId || null,\n    shared: file.shared === true,\n    owned_by_me: file.ownedByMe !== false,\n    web_view_link: file.webViewLink || `https://drive.google.com/open?id=${encodeURIComponent(file.id)}`,\n    permission_ids: Array.isArray(file.permissionIds) ? sortedUnique(file.permissionIds) : null,\n    last_modifier_name: lm.displayName || null,\n    last_modifier_email: lm.emailAddress || null,\n    size: file.size != null ? String(file.size) : null,\n  };\n}\n\n/** Normalize one Drive Change resource. Shared-drive (changeType=drive) entries are ignored. */\nfunction normalizeChange(change) {\n  if (!change) return null;\n  if (change.changeType && change.changeType !== 'file') return null;\n  const fileId = change.fileId || (change.file && change.file.id);\n  if (!fileId) return null;\n  return {\n    file_id: fileId,\n    removed: change.removed === true || !change.file,\n    time: change.time || null,\n    file: change.removed ? null : normalizeFile(change.file),\n  };\n}\n\nfunction sameArray(a, b) {\n  if (!a || !b) return a === b;\n  if (a.length !== b.length) return false;\n  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;\n  return true;\n}\n\nfunction ms(v) {\n  const t = v ? Date.parse(v) : NaN;\n  return Number.isNaN(t) ? null : t;\n}\n\nfunction makeEvent(op, cur, prev, change, source, extra) {\n  const base = cur || prev;\n  const stampSource = op === 'deleted' ? change.time || (prev && prev.modified_time)\n    : (cur && cur.modified_time) || change.time;\n  let stamp = stampSource || 'na';\n  if (op === 'shared' || op === 'permissions_changed') stamp = (cur.permission_ids || []).join('.') || stamp;\n  if (op === 'moved' || op === 'renamed' || op === 'folder_renamed') {\n    stamp = `${stamp}|${op === 'moved' ? (cur.parents || []).join('.') : cur.name}`;\n  }\n  return Object.assign({\n    event_key: `drive:${base.file_id}:${op}:${stamp}`,\n    file_id: base.file_id,\n    operation: op,\n    file_name: base.name,\n    mime_type: base.mime_type,\n    is_folder: base.is_folder,\n    parents: base.parents || [],\n    previous_name: null,\n    previous_parents: null,\n    modified_time: base.modified_time,\n    change_time: change.time || null,\n    actor_name: cur ? cur.last_modifier_name : null,\n    actor_email: cur ? cur.last_modifier_email : null,\n    web_view_link: base.web_view_link,\n    source: source || 'changes',\n  }, extra || {});\n}\n\n/**\n * Classify one normalized change against the previous snapshot.\n * @param {object} change   normalized change ({file_id, removed, time, file})\n * @param {object|null} prev previous snapshot row (may include deleted_at)\n * @param {object} [ctx]     {baselineAt: ISO time monitoring started, source}\n * @returns {{events: object[], snapshot: object|null, tombstone: boolean}}\n */\nfunction classifyChange(change, prev, ctx) {\n  const c = ctx || {};\n  const source = c.source || 'changes';\n  const events = [];\n  const prevLive = prev && !prev.deleted_at ? prev : null;\n\n  if (change.removed) {\n    if (prevLive && !c.isRoot) events.push(makeEvent('deleted', null, prevLive, change, source));\n    return { events, snapshot: null, tombstone: !!prevLive };\n  }\n\n  const cur = change.file;\n  if (!cur) return { events, snapshot: null, tombstone: false };\n\n  if (!prevLive) {\n    if (cur.trashed) return { events, snapshot: cur, tombstone: false };\n    const baseline = ms(c.baselineAt);\n    const created = ms(cur.created_time);\n    const existedBefore = baseline !== null && created !== null && created < baseline;\n    let op;\n    if (prev && prev.deleted_at) op = 'added';\n    else if (!existedBefore) op = cur.is_folder ? 'folder_created' : 'created';\n    else if (!cur.owned_by_me) op = 'added';\n    else op = 'modified';\n    if (op === 'modified' && cur.is_folder) return { events, snapshot: cur, tombstone: false };\n    events.push(makeEvent(op, cur, null, change, source));\n    return { events, snapshot: cur, tombstone: false };\n  }\n\n  // Trash state changes take precedence: other diffs are usually side effects.\n  if (cur.trashed && !prevLive.trashed) {\n    events.push(makeEvent('trashed', cur, prevLive, change, source));\n    return { events, snapshot: cur, tombstone: false };\n  }\n  if (!cur.trashed && prevLive.trashed) {\n    events.push(makeEvent('restored', cur, prevLive, change, source));\n    return { events, snapshot: cur, tombstone: false };\n  }\n  if (cur.trashed) return { events, snapshot: cur, tombstone: false };\n\n  if (cur.name !== prevLive.name) {\n    events.push(makeEvent(cur.is_folder ? 'folder_renamed' : 'renamed', cur, prevLive, change, source,\n      { previous_name: prevLive.name }));\n  }\n  if (!sameArray(cur.parents, prevLive.parents) && (prevLive.parents || []).length + (cur.parents || []).length > 0) {\n    events.push(makeEvent('moved', cur, prevLive, change, source, { previous_parents: prevLive.parents || [] }));\n  }\n  if (prevLive.permission_ids && cur.permission_ids && !sameArray(cur.permission_ids, prevLive.permission_ids)) {\n    const before = new Set(prevLive.permission_ids);\n    const added = cur.permission_ids.filter((p) => !before.has(p));\n    events.push(makeEvent(added.length ? 'shared' : 'permissions_changed', cur, prevLive, change, source,\n      { details: { added_permissions: added.length, removed_permissions: prevLive.permission_ids.filter((p) => !cur.permission_ids.includes(p)).length } }));\n  } else if (cur.shared && !prevLive.shared) {\n    // permissionIds not visible (e.g. file owned by someone else): fall back to the shared flag.\n    events.push(makeEvent('shared', cur, prevLive, change, source));\n  }\n\n  if (!cur.is_folder) {\n    const contentChanged =\n      (cur.md5 && prevLive.md5 && cur.md5 !== prevLive.md5) ||\n      (cur.head_revision_id && prevLive.head_revision_id && cur.head_revision_id !== prevLive.head_revision_id);\n    const newer = ms(cur.modified_time) !== null && ms(prevLive.modified_time) !== null &&\n      ms(cur.modified_time) > ms(prevLive.modified_time);\n    // Binary files expose a checksum/revision: trust it. Google Docs/Sheets/Slides have\n    // neither, so a newer modifiedTime with no other detected change means \"modified\".\n    const comparable = (cur.md5 || cur.head_revision_id) && (prevLive.md5 || prevLive.head_revision_id);\n    if (contentChanged || (!comparable && newer && events.length === 0)) {\n      events.push(makeEvent('modified', cur, prevLive, change, source));\n    }\n  }\n  return { events, snapshot: cur, tombstone: false };\n}\n\n/**\n * Classify a batch of normalized changes. Later changes for the same file see the\n * snapshot produced by earlier ones.\n * @param {object[]} changes\n * @param {Object<string, object>} snapshots map file_id -> snapshot\n * @param {object} ctx {baselineAt, rootId, source}\n */\nfunction classifyBatch(changes, snapshots, ctx) {\n  const c = ctx || {};\n  const state = Object.assign({}, snapshots || {});\n  const events = [];\n  const upserts = {};\n  const tombstones = new Set();\n  for (const ch of changes) {\n    if (!ch) continue;\n    const prev = state[ch.file_id] || null;\n    const r = classifyChange(ch, prev, Object.assign({}, c, { isRoot: ch.file_id === c.rootId }));\n    events.push(...r.events);\n    if (r.snapshot) {\n      state[ch.file_id] = r.snapshot;\n      upserts[ch.file_id] = r.snapshot;\n      tombstones.delete(ch.file_id);\n    } else if (r.tombstone) {\n      state[ch.file_id] = Object.assign({}, prev, { deleted_at: ch.time || new Date().toISOString() });\n      tombstones.add(ch.file_id);\n      delete upserts[ch.file_id];\n    }\n  }\n  const seen = new Set();\n  const unique = events.filter((e) => (seen.has(e.event_key) ? false : (seen.add(e.event_key), true)));\n  return { events: unique, snapshots: Object.values(upserts), tombstones: Array.from(tombstones) };\n}\n\n/**\n * Periodic reconciliation: turn a complete files.list listing into synthetic changes,\n * including removals for snapshot files that no longer appear.\n */\nfunction reconcileListing(listedFiles, snapshotIds, ctx) {\n  const c = ctx || {};\n  const now = c.now || new Date().toISOString();\n  const changes = [];\n  const present = new Set();\n  for (const f of listedFiles || []) {\n    const n = normalizeFile(f);\n    if (!n) continue;\n    present.add(n.file_id);\n    changes.push({ file_id: n.file_id, removed: false, time: n.modified_time || now, file: n });\n  }\n  for (const id of snapshotIds || []) {\n    if (!present.has(id) && id !== c.rootId) changes.push({ file_id: id, removed: true, time: now, file: null });\n  }\n  return changes;\n}\n\nconst MIME_LABELS = {\n  'application/vnd.google-apps.document': 'مستند Google',\n  'application/vnd.google-apps.spreadsheet': 'جدول بيانات Google',\n  'application/vnd.google-apps.presentation': 'عرض تقديمي Google',\n  'application/vnd.google-apps.form': 'نموذج Google',\n  'application/vnd.google-apps.drawing': 'رسم Google',\n  'application/vnd.google-apps.folder': 'مجلد',\n  'application/vnd.google-apps.shortcut': 'اختصار',\n  'application/pdf': 'ملف PDF',\n  'application/msword': 'مستند Word',\n  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'مستند Word',\n  'application/vnd.ms-excel': 'جدول Excel',\n  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'جدول Excel',\n  'application/vnd.ms-powerpoint': 'عرض PowerPoint',\n  'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'عرض PowerPoint',\n  'text/plain': 'ملف نصي',\n  'text/csv': 'ملف CSV',\n  'application/zip': 'ملف مضغوط',\n  'application/x-rar-compressed': 'ملف مضغوط',\n};\n\nfunction mimeLabel(mime) {\n  if (!mime) return 'غير معروف';\n  if (MIME_LABELS[mime]) return MIME_LABELS[mime];\n  if (mime.startsWith('image/')) return 'صورة';\n  if (mime.startsWith('video/')) return 'فيديو';\n  if (mime.startsWith('audio/')) return 'ملف صوتي';\n  if (mime.startsWith('text/')) return 'ملف نصي';\n  if (mime.startsWith('application/vnd.google-apps.')) return 'ملف Google';\n  return mime;\n}\n\nconst OPERATION_LABELS = {\n  created: 'إنشاء ملف جديد',\n  folder_created: 'إنشاء مجلد جديد',\n  modified: 'تعديل',\n  renamed: 'إعادة تسمية',\n  folder_renamed: 'إعادة تسمية مجلد',\n  moved: 'نقل',\n  trashed: 'نقل إلى سلة المهملات',\n  restored: 'استعادة من سلة المهملات',\n  deleted: 'حذف',\n  shared: 'مشاركة',\n  permissions_changed: 'تغيير الصلاحيات',\n  added: 'إضافة (تمت مشاركته معك)',\n};\n\nfunction operationLabel(op) {\n  return OPERATION_LABELS[op] || op;\n}\n\nmodule.exports = {\n  FOLDER_MIME, FILE_FIELDS, CHANGE_FIELDS, LIST_FIELDS,\n  normalizeFile, normalizeChange, classifyChange, classifyBatch, reconcileListing,\n  mimeLabel, operationLabel, OPERATION_LABELS,\n};\n\n};\n// ---- end of bundle\n\nconst d = __aswan('drive/classify');\nconst snap = $('Build snapshot').first().json;\nconst s = $input.first().json.r || {};\nconst known = $input.first().json.known || [];\nconst rootId = s.root_id || snap.root.file_id;\nconst changes = d.reconcileListing(snap.listing, known, { rootId, now: new Date().toISOString() });\nconst r = d.classifyBatch(changes, s.snapshots || {}, { baselineAt: s.baseline_at, rootId, source: 'reconcile' });\nconst out = { events: r.events, snapshots: r.snapshots, tombstones: r.tombstones, mark_success: true };\nif (snap.drive_mode === 'reconcile_reset') out.cursor = snap.token;\nreturn [{ json: out }];\n"
+      },
+      "id": "32f9e3e9-84ae-4f95-a0f1-02b9826a4a25",
+      "name": "Reconcile with listing",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2640,
+        800
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT aswan.drive_record($1::jsonb) AS r;",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify($json) }}"
+        }
+      },
+      "id": "665a7f96-6753-44b3-a32d-422270252097",
+      "name": "Record reconciliation",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2880,
+        800
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "AswanCredPg00001",
+          "name": "Aswan Postgres"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "139670d5-69a1-4091-a1e4-23f02ae95991",
+              "leftValue": "={{ $json.purge }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "f0f295a0-e9df-4e7b-a803-6b0b87a76d79",
+      "name": "Reconcile run?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        960,
+        1200
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT aswan.purge_old() AS r;",
+        "options": {}
+      },
+      "id": "ee0838d1-c0fd-4c35-a82d-05c720d8480f",
+      "name": "Purge old data",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1200,
+        1200
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "AswanCredPg00001",
+          "name": "Aswan Postgres"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    }
+  ],
+  "connections": {
+    "Run manually": {
+      "main": [
+        [
+          {
+            "node": "Manual mode",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual mode": {
+      "main": [
+        [
+          {
+            "node": "Load context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "When called": {
+      "main": [
+        [
+          {
+            "node": "Load context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Daily reconciliation 03:30": {
+      "main": [
+        [
+          {
+            "node": "Reconcile mode",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reconcile mode": {
+      "main": [
+        [
+          {
+            "node": "Load context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load context": {
+      "main": [
+        [
+          {
+            "node": "Plan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Plan": {
+      "main": [
+        [
+          {
+            "node": "Gmail sync needed?",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Drive sync needed?",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Reconcile run?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail sync needed?": {
+      "main": [
+        [
+          {
+            "node": "Get Gmail profile",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Gmail profile": {
+      "main": [
+        [
+          {
+            "node": "Backfill needed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Backfill needed?": {
+      "main": [
+        [
+          {
+            "node": "List messages since",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No backfill",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "List messages since": {
+      "main": [
+        [
+          {
+            "node": "Collect message ids",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Collect message ids": {
+      "main": [
+        [
+          {
+            "node": "Gmail baseline",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "No backfill": {
+      "main": [
+        [
+          {
+            "node": "Gmail baseline",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail baseline": {
+      "main": [
+        [
+          {
+            "node": "Save Gmail baseline",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Drive sync needed?": {
+      "main": [
+        [
+          {
+            "node": "Get start page token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get start page token": {
+      "main": [
+        [
+          {
+            "node": "Get root folder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get root folder": {
+      "main": [
+        [
+          {
+            "node": "List all files",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "List all files": {
+      "main": [
+        [
+          {
+            "node": "Build snapshot",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build snapshot": {
+      "main": [
+        [
+          {
+            "node": "First baseline?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "First baseline?": {
+      "main": [
+        [
+          {
+            "node": "Save Drive baseline",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Load all snapshots",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load all snapshots": {
+      "main": [
+        [
+          {
+            "node": "Reconcile with listing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reconcile with listing": {
+      "main": [
+        [
+          {
+            "node": "Record reconciliation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reconcile run?": {
+      "main": [
+        [
+          {
+            "node": "Purge old data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Africa/Cairo",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "AswanWF06ErrRec0"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "tags": []
+}

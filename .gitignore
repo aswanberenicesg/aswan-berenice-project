@@ -1,0 +1,10 @@
+node_modules/
+.env
+.env.*
+!.env.example
+tests/e2e/.env.e2e
+backups/
+*.dump
+*.tar.gz
+*.gpg
+.DS_Store
