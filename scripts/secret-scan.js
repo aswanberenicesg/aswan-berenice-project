@@ -120,6 +120,9 @@ function main() {
   }
 
   // 2. History: every blob reachable from every ref, with the first commit that introduced it.
+  // `--all` walks every ref (local and remote-tracking branches, tags, PR refs) plus HEAD, so commits
+  // that exist only on another branch or tag are scanned too.
+  const refs = git(['for-each-ref', '--format=%(refname)']).split('\n').filter(Boolean);
   const commits = git(['rev-list', '--all']).split('\n').filter(Boolean);
   let blobs = 0;
   for (const c of commits) {
@@ -143,7 +146,8 @@ function main() {
     const k = `${f.rule}|${f.path}|${f.preview}`;
     if (!keys.has(k)) { keys.add(k); unique.push(f); }
   }
-  console.log(`secret-scan: ${tracked.length} tracked files, ${commits.length} commits, ${blobs} unique blobs, ${RULES.length} rules`);
+  console.log(`secret-scan: ${tracked.length} tracked files, ${refs.length} refs, ${commits.length} commits reachable from all refs, ${blobs} unique blobs, ${RULES.length} rules`);
+  if (process.env.SECRET_SCAN_LIST_REFS) console.log(refs.map((r) => `  ref ${r}`).join('\n'));
   const unused = ALLOWED_EXACT.filter((a) => !used.has(a.value));
   if (unused.length) console.log(`secret-scan: warning: ${unused.length} allow-list entries matched nothing; remove them`);
   if (!unique.length) {

@@ -35,7 +35,12 @@ jobs:
       - run: npm ci
       - run: npm run check:workflows
       - run: npm test
-      - run: npm run scan:secrets
+      - name: Secret scan (tracked files + full history of all refs)
+        env:
+          SECRET_SCAN_LIST_REFS: '1'
+        run: |
+          git rev-list --all --count
+          npm run scan:secrets
       - name: Create databases and roles
         env:
           PGPASSWORD: admin-ci-password
