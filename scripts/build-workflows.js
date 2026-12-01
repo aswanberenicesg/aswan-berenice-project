@@ -347,13 +347,10 @@ function aiSummarization() {
 const ai = __aswan('ai/summarize');
 const cfg = $('Load AI config').first().json.cfg;
 const aicfg = cfg.ai || {};
-return $('When called by 01').all().map((it) => {
-  const p = it.json.parsed || {};
-  if (aicfg.enabled === false) return { json: { message_id: it.json.message_id, skip: true, parsed: p } };
-  return { json: { message_id: it.json.message_id, skip: false, request: ai.buildChatRequest(p, aicfg), parsed: { snippet: p.snippet } } };
-});
+// AI is opt-in: ai.prepare() returns skip=true (no request, snippet only) unless ai.enabled === true.
+return $('When called by 01').all().map((it) => ({ json: Object.assign({ message_id: it.json.message_id }, ai.prepare(it.json.parsed, aicfg)) }));
 `);
-  ifNode(wf, 'AI enabled?', '={{ !$json.skip }}');
+  ifNode(wf, 'AI enabled?', '={{ $json.skip === false && !!$json.request }}');
   httpNode(wf, 'OpenAI chat completion', {
     method: 'POST',
     url: "={{ $('Load AI config').first().json.cfg.api.openai_base }}/v1/chat/completions",

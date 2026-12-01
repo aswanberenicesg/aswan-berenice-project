@@ -11,9 +11,11 @@ and `/status` in Telegram.
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | `migrate` or `n8n-bootstrap` exited with an error | Missing or invalid value in `.env` | `docker compose logs migrate n8n-bootstrap`. The message names the variable. |
-| Telegram alert "انتهت صلاحية تفويض Google" | Token revoked, password changed, or app in *Testing* (7-day token expiry) | n8n → Credentials → Aswan Google OAuth2 → *Sign in with Google*. Publish the Google app ([google-oauth.md](google-oauth.md)). Queued work resumes automatically. |
+| Telegram alert "انتهت صلاحية تفويض Google" | Token revoked, password changed, or app in *Testing* (7-day token expiry) | n8n → Credentials → Aswan Google OAuth2 → *Sign in with Google*. Publish the Google app ([google-oauth.md § Testing vs Production](google-oauth.md#testing-vs-production)). Queued work resumes automatically. |
 | No notifications at all, and `/status` does not answer | `TELEGRAM_BOT_TOKEN` wrong, or the webhook is unreachable | `curl https://api.telegram.org/bot<TOKEN>/getMe`, `…/getWebhookInfo` (check `last_error_message`). The domain must serve valid HTTPS. |
 | Bot replies "غير مصرح" to you | `TELEGRAM_OWNER_ID` not set or wrong | Use the id the bot shows. `scripts/aswan-ctl.sh set-owner <id>`. |
+| `migrate` exits with "AI_ENABLED=true but OPENAI_API_KEY is empty" | AI switched on without a key | Set `OPENAI_API_KEY`, or set `AI_ENABLED=false` (the default). Then `docker compose up -d`. |
+| Notifications show "مقتطف من الرسالة" instead of a summary | AI is off (the default) | Expected. To enable, read [privacy.md](privacy.md), then set `OPENAI_API_KEY` and `AI_ENABLED=true`. |
 | Notifications show "الملخص الذكي غير متاح" | OpenAI key missing or invalid, no credit, rate limit, or model name not available | Check `OPENAI_API_KEY` and `OPENAI_MODEL` in `.env`, then `docker compose up -d`. Billing is at platform.openai.com. |
 | `/status` shows Gmail or Drive red | API error. See "آخر خطأ" on the status line. | `docker compose logs n8n`, and the n8n editor → Executions (failed runs are kept for 7 days). |
 | Drive sends one "تحديثات متعددة" message | Many changes at once (more than the burst threshold) | Expected. Use `/drive` for details, or raise `drive.burst_threshold`. |

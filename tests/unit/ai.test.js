@@ -77,3 +77,63 @@ test('AI unavailable fallback uses only the short Gmail snippet', () => {
   assert.deepEqual(f.required_actions, []);
   assert.equal(ai.fallbackSummary(parsed, 'disabled').ai_status, 'disabled');
 });
+
+// ------------------------------------------------------------------ privacy: AI is opt-in
+test('AI is enabled only by an explicit enabled: true', () => {
+  for (const cfg of [undefined, null, {}, { enabled: false }, { enabled: 'true' }, { enabled: 1 }, { enabled: null }]) {
+    assert.equal(ai.isEnabled(cfg), false, JSON.stringify(cfg));
+  }
+  assert.equal(ai.isEnabled({ enabled: true }), true);
+});
+
+test('AI disabled: no request is built and only the Gmail snippet is kept', () => {
+  for (const cfg of [undefined, {}, { enabled: false }]) {
+    const r = ai.prepare(parsed, cfg);
+    assert.equal(r.skip, true);
+    assert.equal(r.request, undefined);
+    assert.deepEqual(Object.keys(r.parsed), ['snippet']);
+    const out = JSON.stringify(r);
+    for (const leak of ['Sara', 'sara@example.com', 'Approval needed', 'budget.xlsx', '2026-12-01T10']) {
+      assert.ok(!out.includes(leak), `disabled mode must not carry ${leak}`);
+    }
+    const f = ai.fallbackSummary(r.parsed, 'disabled');
+    assert.equal(f.ai_status, 'disabled');
+    assert.equal(f.snippet, parsed.snippet);
+  }
+});
+
+test('AI enabled: the request contains exactly the documented fields, never attachment contents', () => {
+  const long = Object.assign({}, parsed, { body: 'x'.repeat(20000) });
+  const r = ai.prepare(long, { enabled: true, max_input_chars: 12000 });
+  assert.equal(r.skip, false);
+  const user = r.request.messages.find((m) => m.role === 'user').content;
+  assert.match(user, /From: Sara <sara@example\.com>/);
+  assert.match(user, /Subject: Approval needed/);
+  assert.match(user, /Received: 2026-12-01T10:00:00\.000Z/);
+  assert.match(user, /- budget\.xlsx/);
+  assert.ok((user.match(/x/g) || []).length <= 12000, 'body is capped at max_input_chars');
+  assert.deepEqual(Object.keys(r.parsed), ['snippet'], 'only the snippet is carried past the request');
+});
+
+test('shipped defaults keep AI off', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const root = path.join(__dirname, '..', '..');
+  const sql = fs.readFileSync(path.join(root, 'database/migrations/001_schema.sql'), 'utf8');
+  assert.match(sql, /\('ai', '\{"enabled": false,/);
+  assert.match(fs.readFileSync(path.join(root, '.env.example'), 'utf8'), /^AI_ENABLED=false$/m);
+  assert.match(fs.readFileSync(path.join(root, 'docker-compose.yml'), 'utf8'), /AI_ENABLED: \$\{AI_ENABLED:-false\}/);
+});
+
+test('migrate refuses AI_ENABLED=true without an OpenAI key, and rejects invalid values', () => {
+  const { spawnSync } = require('child_process');
+  const path = require('path');
+  const script = path.join(__dirname, '..', '..', 'scripts', 'migrate.sh');
+  const run = (env) => spawnSync('sh', [script], { env: Object.assign({ PATH: process.env.PATH, PGHOST: '127.0.0.1', PGPORT: '1' }, env), encoding: 'utf8', timeout: 10000 });
+  const noKey = run({ AI_ENABLED: 'true' });
+  assert.equal(noKey.status, 1);
+  assert.match(noKey.stderr, /OPENAI_API_KEY is empty/);
+  const bad = run({ AI_ENABLED: 'yes' });
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /must be true or false/);
+});

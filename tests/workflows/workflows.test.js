@@ -118,3 +118,62 @@ test('Code node bundle executes: Gmail parse → format inside the bundled runti
   assert.equal(out[0].json.dedupe_key, `gmail:${parsed.messageId}`);
   assert.match(out[0].json.text, /Bundle check/);
 });
+
+test('privacy: only workflow 03 talks to OpenAI, and only behind the AI-enabled gate', () => {
+  for (const w of workflows) {
+    const s = JSON.stringify(w.json);
+    const usesOpenAI = s.includes(CREDENTIALS.openai.id) || s.includes('openai_base');
+    assert.equal(usesOpenAI, w.json.id === WORKFLOW_IDS.ai, `${w.json.name} must not reach OpenAI`);
+  }
+  const wf = workflows.find((w) => w.json.id === WORKFLOW_IDS.ai).json;
+  const http = wf.nodes.filter((n) => n.type === 'n8n-nodes-base.httpRequest');
+  assert.deepEqual(http.map((n) => n.name), ['OpenAI chat completion']);
+  // The HTTP node's only input is the TRUE output of the gate.
+  const inputs = [];
+  for (const [from, c] of Object.entries(wf.connections)) {
+    (c.main || []).forEach((outs, idx) => (outs || []).forEach((t) => { if (t.node === 'OpenAI chat completion') inputs.push([from, idx]); }));
+  }
+  assert.deepEqual(inputs, [['AI enabled?', 0]]);
+  const gate = wf.nodes.find((n) => n.name === 'AI enabled?');
+  assert.equal(gate.parameters.conditions.conditions[0].leftValue, '={{ $json.skip === false && !!$json.request }}');
+});
+
+test('privacy: workflow 03 builds no OpenAI request unless ai.enabled is exactly true', () => {
+  const wf = workflows.find((w) => w.json.id === WORKFLOW_IDS.ai).json;
+  const code = wf.nodes.find((n) => n.name === 'Prepare requests').parameters.jsCode;
+  const parsed = { senderName: 'Sara', senderEmail: 'sara@example.com', subject: 'Secret subject', body: 'Secret body', snippet: 'short', attachmentNames: ['a.pdf'] };
+  const run = (aiCfg) => {
+    const $ = (name) => ({
+      first: () => ({ json: { cfg: aiCfg === undefined ? {} : { ai: aiCfg } } }),
+      all: () => (name === 'When called by 01' ? [{ json: { message_id: 'm1', parsed } }] : []),
+    });
+    // eslint-disable-next-line no-new-func
+    return new Function('$', code)($);
+  };
+  for (const cfg of [undefined, {}, { enabled: false }, { enabled: 'true' }]) {
+    const out = run(cfg);
+    assert.equal(out[0].json.skip, true);
+    assert.equal(out[0].json.request, undefined);
+    assert.ok(!JSON.stringify(out).includes('Secret'), 'no subject/body passed along when disabled');
+  }
+  const on = run({ enabled: true });
+  assert.equal(on[0].json.skip, false);
+  assert.match(JSON.stringify(on[0].json.request), /Secret body/);
+});
+
+test('Drive scope: whole My Drive at every depth, Shared Drives excluded, no folder filter', () => {
+  const params = (wfId, nodeName) => {
+    const wf = workflows.find((w) => w.json.id === wfId).json;
+    const node = wf.nodes.find((n) => n.name === nodeName);
+    return Object.fromEntries(node.parameters.queryParameters.parameters.map((p) => [p.name, p.value]));
+  };
+  const changes = params(WORKFLOW_IDS.drive, 'Fetch Drive changes');
+  assert.equal(changes.includeItemsFromAllDrives, 'false', 'Shared Drives are not monitored');
+  assert.equal(changes.spaces, 'drive');
+  assert.equal(changes.includeRemoved, 'true');
+  assert.equal(changes.driveId, undefined);
+  const list = params(WORKFLOW_IDS.sync, 'List all files');
+  assert.equal(list.corpora, 'user');
+  assert.equal(list.includeItemsFromAllDrives, 'false');
+  assert.equal(list.q, undefined, 'no parent/folder filter: nested folders at any depth are included');
+});

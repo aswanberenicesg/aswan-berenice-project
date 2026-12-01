@@ -117,8 +117,21 @@ test('stack: 8 workflows imported and published, credentials present, webhook re
     '07 - Telegram Commands', '08 - Initial Synchronization and Recovery']) {
     assert.ok(out.includes(name), `${name} imported`);
   }
+  // Every workflow is published (active) in n8n's own database, with a published version where the
+  // schema has one (n8n 3.x).
+  const raw = execSync(`${COMPOSE} exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d n8n -At -c "SELECT json_agg(w) FROM workflow_entity w"'`, { encoding: 'utf8' });
+  const rows = JSON.parse(raw.trim());
+  assert.equal(rows.length, 8, 'exactly 8 workflows');
+  for (const w of rows) {
+    assert.equal(w.active, true, `${w.name} active`);
+    if ('activeVersionId' in w) assert.ok(w.activeVersionId, `${w.name} has a published version`);
+  }
   const st = await state();
-  assert.ok(st.telegram.webhook && st.telegram.webhook.secret_token, 'webhook registered with secret token');
+  const wh = st.telegram.webhook;
+  assert.ok(wh && wh.secret_token && wh.secret_token.length >= 16, 'webhook registered with a secret token');
+  assert.match(wh.url, /^http:\/\/n8n:5678\/webhook\//, 'webhook URL built from N8N_WEBHOOK_URL');
+  const allowed = typeof wh.allowed_updates === 'string' ? JSON.parse(wh.allowed_updates) : wh.allowed_updates;
+  assert.ok(allowed.includes('message') && allowed.includes('callback_query'), 'receives messages and button presses');
   const health = await fetch(`${N8N}/healthz`);
   assert.equal(health.status, 200);
 });
@@ -213,6 +226,28 @@ test('gmail: AI unavailable still delivers the notification with a short snippet
   await mock('openai/mode', { mode: 'ok' });
 });
 
+test('gmail: AI disabled sends nothing to OpenAI and uses only the Gmail snippet', { skip }, async () => {
+  await mock('openai/mode', { mode: 'ok' });
+  await q(`SELECT aswan.merge_config('ai', '{"enabled": false}')`);
+  const st0 = await state();
+  const calls0 = st0.openai.calls;
+  const req0 = st0.requests.length;
+  await mock('gmail/add', { messages: [fx.message({ id: 'e2e000000000000a', subject: 'Private matter', snippet: 'Gmail snippet only.', internalDate: now(),
+    body: fx.textPart('text/plain', 'Confidential body text that must stay private.') })] });
+  const before = (await sent()).length;
+  runWorkflow('AswanWF01GmailMn');
+  const m = await waitFor(async () => (await sent()).slice(before).find((x) => x.text.includes('Private matter')), 'AI-disabled notification', 200000);
+  assert.match(m.text, /مقتطف من الرسالة/);
+  assert.match(m.text, /Gmail snippet only\./);
+  assert.ok(!m.text.includes('Confidential body'), 'full body never forwarded');
+  const st1 = await state();
+  assert.equal(st1.openai.calls, calls0, 'no OpenAI call while AI is disabled');
+  assert.ok(!st1.requests.slice(req0).some((r) => r.path.startsWith('/openai')), 'no request reached the OpenAI endpoint');
+  const row = (await q("SELECT ai_status FROM aswan.gmail_messages WHERE message_id='e2e000000000000a'"))[0];
+  assert.equal(row.ai_status, 'disabled');
+  await q(`SELECT aswan.merge_config('ai', '{"enabled": true}')`);
+});
+
 test('drive: create, modify Doc/Sheet, rename, move, share, trash, delete, new folder', { skip }, async () => {
   const before = (await sent()).length;
   const t = new Date().toISOString();
@@ -299,6 +334,12 @@ test('telegram security: unauthorized user gets no private data, replies rate-li
   const st = await state();
   const r = await fetch(st.telegram.webhook.url.replace('http://n8n:5678', N8N), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(cmd('/gmail')) });
   assert.notEqual(r.status, 200, 'request without secret token rejected');
+  const before2 = (await sent()).length;
+  const wrong = await fetch(st.telegram.webhook.url.replace('http://n8n:5678', N8N), { method: 'POST',
+    headers: { 'content-type': 'application/json', 'X-Telegram-Bot-Api-Secret-Token': 'wrong-secret-value' }, body: JSON.stringify(cmd('/gmail')) });
+  assert.notEqual(wrong.status, 200, 'request with a wrong secret token rejected');
+  await new Promise((res) => setTimeout(res, 5000));
+  assert.equal((await sent()).length, before2, 'forged requests trigger no reply');
 });
 
 test('daily summary: sent once with statistics and AI actions', { skip }, async () => {
@@ -306,7 +347,7 @@ test('daily summary: sent once with statistics and AI actions', { skip }, async 
   const before = (await sent()).length;
   runWorkflow('AswanWF05Daily00');
   const m = await waitFor(async () => (await sent()).slice(before).find((x) => x.text.includes('الملخص اليومي')), 'daily summary', 60000);
-  assert.match(m.text, /الرسائل الجديدة: 5/);
+  assert.match(m.text, /الرسائل الجديدة: 6/);
   assert.match(m.text, /الرسائل المهمة: 1/);
   assert.match(m.text, /رسائل بمرفقات: 2/);
   assert.match(m.text, /ملفات جديدة: 2/);

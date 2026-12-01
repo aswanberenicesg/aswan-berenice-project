@@ -48,7 +48,7 @@ test('config defaults and owner id', { skip }, async () => {
   const cfg = (await q('SELECT aswan.get_config() AS c'))[0].c;
   assert.equal(cfg.timezone, 'Africa/Cairo');
   assert.equal(cfg.daily_summary.hour, 21);
-  assert.equal(cfg.ai.enabled, true);
+  assert.equal(cfg.ai.enabled, false, 'AI is opt-in');
   assert.equal((await q('SELECT aswan.owner_chat_id() AS o'))[0].o, '111222333');
 });
 
@@ -138,6 +138,8 @@ test('drive init is silent, then events are recorded idempotently with folder pa
       { file_id: 'fA', name: 'Projects', mime_type: 'application/vnd.google-apps.folder', is_folder: true, parents: ['root1'] },
       { file_id: 'fB', name: '2026', mime_type: 'application/vnd.google-apps.folder', is_folder: true, parents: ['fA'] },
       { file_id: 'doc', name: 'Plan', mime_type: 'application/vnd.google-apps.document', parents: ['fB'], modified_time: '2026-12-01T01:00:00Z', permission_ids: ['o'] },
+      // 12 levels of nested folders under 2026: every depth of My Drive is part of the snapshot.
+      ...Array.from({ length: 12 }, (_, i) => ({ file_id: `deep${i + 1}`, name: `L${i + 1}`, mime_type: 'application/vnd.google-apps.folder', is_folder: true, parents: [i ? `deep${i}` : 'fB'] })),
     ],
   });
   assert.equal((await q('SELECT count(*)::int AS n FROM aswan.drive_events'))[0].n, 0, 'no historical notifications');
@@ -147,6 +149,8 @@ test('drive init is silent, then events are recorded idempotently with folder pa
   assert.equal(snaps.snapshots.doc.name, 'Plan');
   assert.equal(snaps.snapshots.nope, undefined);
   assert.equal((await q("SELECT aswan.drive_folder_path(ARRAY['fB']) AS p"))[0].p, 'ملفاتي / Projects / 2026');
+  assert.equal((await q("SELECT aswan.drive_folder_path(ARRAY['deep12']) AS p"))[0].p,
+    'ملفاتي / Projects / 2026 / ' + Array.from({ length: 12 }, (_, i) => `L${i + 1}`).join(' / '), 'nested folders resolve to the full path');
 
   const ev = {
     event_key: 'drive:doc:moved:x', file_id: 'doc', operation: 'moved', file_name: 'Plan',
@@ -221,7 +225,7 @@ test('daily stats, sent-once flag, and bot queries', { skip }, async () => {
 
   const st = await call('bot_query', { action: 'status' });
   assert.equal(st.cursors.gmail_history_id.value, 'set');
-  assert.equal(st.ai.enabled, true);
+  assert.equal(st.ai.enabled, false);
   const gm = await call('bot_query', { action: 'gmail' });
   assert.ok(gm.some((m) => m.message_id === 'm1'));
   const det = await call('bot_query', { action: 'details_gmail', ref: 'm1' });

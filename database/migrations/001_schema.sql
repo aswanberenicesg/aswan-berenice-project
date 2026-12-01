@@ -189,7 +189,7 @@ INSERT INTO aswan.system_config (key, value, description) VALUES
   ('telegram_owner_id', 'null', 'Numeric Telegram user id of the only authorized user'),
   ('gmail', '{"include_spam": false, "include_trash": false, "batch_size": 20, "body_max_chars": 12000, "start_from": null, "account_index": 0}', 'Gmail monitoring options; start_from = ISO date to backfill from on first sync, null = only new mail'),
   ('drive', '{"burst_threshold": 15, "modify_cooldown_minutes": 10, "batch_size": 30}', 'Drive monitoring options'),
-  ('ai', '{"enabled": true, "model": "gpt-4o-mini", "max_input_chars": 12000, "temperature": 0.1, "max_output_tokens": 700}', 'OpenAI summarization options'),
+  ('ai', '{"enabled": false, "model": "gpt-4o-mini", "max_input_chars": 12000, "temperature": 0.1, "max_output_tokens": 700}', 'OpenAI summarization options'),
   ('daily_summary', '{"enabled": true, "hour": 21, "minute": 0}', 'Daily summary local time'),
   ('api', '{"gmail_base": "https://gmail.googleapis.com", "drive_base": "https://www.googleapis.com", "openai_base": "https://api.openai.com"}', 'API base URLs (overridden only in automated tests)'),
   ('health', '{"stale_minutes": 15, "alert_throttle_minutes": 30, "max_attempts_alert": 5, "retention_days": 180}', 'Health check and retention options')

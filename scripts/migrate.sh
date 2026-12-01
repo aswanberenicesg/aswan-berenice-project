@@ -8,6 +8,16 @@
 #                       GMAIL_START_FROM DAILY_SUMMARY_HOUR DAILY_SUMMARY_MINUTE
 set -eu
 
+# Validate the AI switch before touching the database (fail fast, nothing half-applied).
+case "${AI_ENABLED:-false}" in
+  true)
+    if [ "${OPENAI_API_KEY_CONFIGURED:-}" != "true" ]; then
+      echo "migrate: AI_ENABLED=true but OPENAI_API_KEY is empty. Set the key or set AI_ENABLED=false." >&2; exit 1
+    fi;;
+  false) ;;
+  *) echo "migrate: AI_ENABLED must be true or false" >&2; exit 1;;
+esac
+
 DIR="${MIGRATIONS_DIR:-/migrations}"
 PSQL="psql -v ON_ERROR_STOP=1 -X -q"
 
@@ -65,10 +75,11 @@ if [ -n "${OPENAI_MODEL:-}" ]; then
   case "$OPENAI_MODEL" in *[!A-Za-z0-9._:-]*) echo "migrate: invalid OPENAI_MODEL" >&2; exit 1;; esac
   mergecfg ai "{\"model\": \"$OPENAI_MODEL\"}"
 fi
-case "${AI_ENABLED:-}" in
-  true|false) mergecfg ai "{\"enabled\": $AI_ENABLED}";;
-  '') ;;
-  *) echo "migrate: AI_ENABLED must be true or false" >&2; exit 1;;
+# AI is opt-in. Anything other than an explicit AI_ENABLED=true leaves it off, so no email data
+# is ever sent to OpenAI by default. Enabling it without an API key is refused.
+case "${AI_ENABLED:-false}" in
+  true) mergecfg ai '{"enabled": true}';;
+  *) mergecfg ai '{"enabled": false}';;
 esac
 if [ -n "${GMAIL_START_FROM:-}" ]; then
   if [ "$GMAIL_START_FROM" = "now" ]; then

@@ -81,7 +81,9 @@ services:
       TELEGRAM_OWNER_ID: ${TELEGRAM_OWNER_ID:-}
       ASWAN_TIMEZONE: ${ASWAN_TIMEZONE:-Africa/Cairo}
       OPENAI_MODEL: ${OPENAI_MODEL:-}
-      AI_ENABLED: ${AI_ENABLED:-}
+      AI_ENABLED: ${AI_ENABLED:-false}
+      # Only "true" or empty: tells migrate whether a key exists without passing the key itself.
+      OPENAI_API_KEY_CONFIGURED: ${OPENAI_API_KEY:+true}
       GMAIL_START_FROM: ${GMAIL_START_FROM:-}
       DAILY_SUMMARY_HOUR: ${DAILY_SUMMARY_HOUR:-}
       DAILY_SUMMARY_MINUTE: ${DAILY_SUMMARY_MINUTE:-}

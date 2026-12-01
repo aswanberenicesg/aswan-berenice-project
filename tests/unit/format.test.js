@@ -142,3 +142,12 @@ test('text helpers', () => {
   assert.equal(text.decodeEntities('&#1605;&#x631;&amp;'), 'مر&');
   assert.equal(text.detectLanguage('Hello مرحبا بكم جميعا'), 'ar');
 });
+
+test('AI disabled notification shows only the Gmail snippet', () => {
+  const ai = require('../../src/ai/summarize');
+  const p = { senderName: 'A', senderEmail: 'a@example.com', subject: 'S', snippet: 'Short Gmail snippet', attachmentNames: [], attachmentCount: 0, receivedAt: '2026-12-01T10:00:00Z', gmailUrl: 'https://mail.google.com/mail/u/0/#all/x' };
+  const t = fmt.gmailNotification(p, ai.fallbackSummary({ snippet: p.snippet }, 'disabled'), { tz: 'Africa/Cairo' });
+  assert.match(t, /مقتطف من الرسالة/);
+  assert.match(t, /Short Gmail snippet/);
+  assert.doesNotMatch(t, /ملخص الرسالة|غير متاح/);
+});

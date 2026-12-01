@@ -26,6 +26,8 @@ jobs:
           --health-cmd "pg_isready -U admin" --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # full history for the secret scan
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -33,6 +35,7 @@ jobs:
       - run: npm ci
       - run: npm run check:workflows
       - run: npm test
+      - run: npm run scan:secrets
       - name: Create databases and roles
         env:
           PGPASSWORD: admin-ci-password

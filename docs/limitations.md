@@ -4,6 +4,15 @@ These come from the Google, Telegram and OpenAI APIs or from design choices. The
 
 ## Google Drive
 
+### What is covered
+
+* **All of My Drive, at every depth.** The change feed (`changes.list`) is account-wide, not folder-based, and the initial snapshot (`files.list`, `corpora=user`) has no folder filter. Every folder and nested sub-folder in My Drive is therefore included automatically, including folders created later. There is no per-folder include or exclude list. Folder paths are built from stored snapshots and are tested to 12+ levels; path display climbs at most 30 levels.
+* **Files shared with you** (owned by someone else) are included when they appear in your Drive or "Shared with me" (`restrictToMyDrive=false`).
+* **Shared Drives (Team Drives) are NOT monitored.** Requests use `includeItemsFromAllDrives=false`, so files that live in a Shared Drive never produce notifications, even if you are a member. A test (`tests/workflows/workflows.test.js` "Drive scope") fails if this changes. Monitoring Shared Drives would need one change feed per drive (`driveId`) and is not implemented.
+* **Not covered:** the hidden Application Data folder, Google Photos, and other accounts.
+
+### Behaviour
+
 * **Changes are snapshots, not diffs.** The Changes API says *that* a file changed and returns its *current* metadata. The operation (created, renamed, moved, …) is inferred by comparing with the snapshot stored in PostgreSQL.
 * **Intermediate edits are not visible.** Polling happens every minute. Several edits to the same file between two polls arrive as one change. For example, a file renamed twice is reported as one rename from the first name to the last.
 * **Google Docs/Sheets/Slides edits.** These files have no checksum. A newer `modifiedTime` with no other detected change is reported as "modified". Live editing produces many changes, so repeated "modified" events for the same file within `drive.modify_cooldown_minutes` (default 10) are stored but not notified. Only the first one in the window sends a message. All of them count in the daily summary.
@@ -11,8 +20,7 @@ These come from the Google, Telegram and OpenAI APIs or from design choices. The
 * **Sharing and permissions.** Detected by comparing `permissionIds` (and the `shared` flag) between snapshots. For files owned by someone else, Google often hides permissions, so only "became shared" can be detected. Whom it was shared with is not reported, because that requires the broader `drive.readonly`-level permission APIs.
 * **Trash vs. permanent delete.** Moving to trash is detected ("نقل إلى سلة المهملات"). A permanent delete (or losing access) arrives as `removed: true` with no metadata. The notification uses the last stored snapshot (name, type, folder), and the link may no longer work.
 * **Files that existed before setup** are stored silently during initial sync. A rename or move of such a file is still detected correctly because a snapshot exists.
-* **Shared drives (Team Drives)** are not monitored in this version. The spec covers "My Drive and all accessible folders". Files shared with you that appear in your Drive are included.
-* **Folder paths** come from stored folder snapshots. A parent folder you cannot see (shared from another account) shows as "غير معروف".
+* **Folder paths** come from stored folder snapshots. When a parent folder is not visible to you (for example a file shared from another account), the path shows only the folders you can see. If none are visible, the folder shows as "غير معروف".
 * **Bulk changes.** When more than `drive.burst_threshold` (default 15) events are pending at once, one aggregated message is sent instead of many. Each event is still recorded, viewable via `/drive`, and counted in the daily summary.
 
 ## Gmail
@@ -26,7 +34,7 @@ These come from the Google, Telegram and OpenAI APIs or from design choices. The
 ## AI summaries
 
 * The summary is produced by an external model (OpenAI). The prompt forbids invented facts, the output is schema-validated, and malformed fields are dropped. Even so, any language model can misread an email. The notification always links to the original.
-* **Privacy.** With AI enabled, the email text (truncated to `ai.max_input_chars`) and attachment *names* are sent to OpenAI. Set `AI_ENABLED=false` to never send email content. Notifications then contain only Gmail's short snippet.
+* **Off by default.** With `AI_ENABLED=false` (default) nothing is sent to OpenAI and notifications show Gmail's short snippet. With AI enabled, the sender, subject, date, attachment *names* and the email text (cut to `ai.max_input_chars`, 12,000 by default) are sent to OpenAI for every incoming email. See [privacy.md](privacy.md).
 * "Important" means the model marked the email `high` or found an explicit request for a reply.
 
 ## Telegram

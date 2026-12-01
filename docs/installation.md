@@ -23,7 +23,8 @@ scripts/init-env.sh
 docker run --rm caddy:2.10.2-alpine caddy hash-password --plaintext 'choose-a-strong-password'
 #    put the hash in ADMIN_BASIC_AUTH_HASH, writing every $ as $$
 
-# 4. Fill in .env: N8N_DOMAIN, ACME_EMAIL, TELEGRAM_BOT_TOKEN, GOOGLE_OAUTH_CLIENT_ID/SECRET, OPENAI_API_KEY
+# 4. Fill in .env: N8N_DOMAIN, ACME_EMAIL, TELEGRAM_BOT_TOKEN, GOOGLE_OAUTH_CLIENT_ID/SECRET
+#    Optional AI (off by default): OPENAI_API_KEY and AI_ENABLED=true
 nano .env
 
 # 5. Start
@@ -65,7 +66,7 @@ Behaviour settings live in `.env` (applied by `migrate`) and in the `aswan.syste
 | Timezone | `Africa/Cairo` | `ASWAN_TIMEZONE` |
 | First Gmail sync start point | `now` (no history) | `GMAIL_START_FROM=now` or `YYYY-MM-DD` |
 | Daily summary time | 21:00 | `DAILY_SUMMARY_HOUR`, `DAILY_SUMMARY_MINUTE` |
-| AI on/off and model | on, `gpt-4o-mini` | `AI_ENABLED`, `OPENAI_MODEL` |
+| AI on/off and model | **off**, `gpt-4o-mini` | `AI_ENABLED` (needs `OPENAI_API_KEY`; read [privacy.md](privacy.md)), `OPENAI_MODEL` |
 | Include spam/trash | off | `system_config.gmail.include_spam/include_trash` |
 | Drive bulk threshold | 15 events | `system_config.drive.burst_threshold` |
 | Google Doc edit cooldown | 10 min | `system_config.drive.modify_cooldown_minutes` |

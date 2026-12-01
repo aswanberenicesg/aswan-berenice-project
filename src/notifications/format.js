@@ -54,13 +54,19 @@ function gmailNotification(p, s, opts) {
   lines.push(`<b>البريد الإلكتروني:</b> ${esc(p.senderEmail || 'غير معروف')}`);
   lines.push(`<b>الموضوع:</b> ${esc(text.truncate(p.subject, 300))}`);
   lines.push('');
-  lines.push('<b>ملخص الرسالة:</b>');
-  if (sum.summary) {
-    lines.push(esc(sum.summary));
-  } else if (sum.snippet) {
-    lines.push(`⚠️ الملخص الذكي غير متاح حاليًا. مقتطف قصير من الرسالة:\n<i>${esc(sum.snippet)}</i>`);
+  if (sum.ai_status === 'disabled') {
+    // AI is off: only Gmail's own short snippet is shown, nothing was sent to OpenAI.
+    lines.push('<b>مقتطف من الرسالة:</b>');
+    lines.push(sum.snippet ? `<i>${esc(sum.snippet)}</i>` : '(لا يوجد مقتطف)');
   } else {
-    lines.push('⚠️ الملخص الذكي غير متاح حاليًا.');
+    lines.push('<b>ملخص الرسالة:</b>');
+    if (sum.summary) {
+      lines.push(esc(sum.summary));
+    } else if (sum.snippet) {
+      lines.push(`⚠️ الملخص الذكي غير متاح حاليًا. مقتطف قصير من الرسالة:\n<i>${esc(sum.snippet)}</i>`);
+    } else {
+      lines.push('⚠️ الملخص الذكي غير متاح حاليًا.');
+    }
   }
   if ((sum.required_actions || []).length) {
     lines.push('');

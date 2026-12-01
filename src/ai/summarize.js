@@ -56,6 +56,24 @@ const RESPONSE_SCHEMA = {
 const DEFAULTS = { model: 'gpt-4o-mini', max_input_chars: 12000, temperature: 0.1, max_output_tokens: 700 };
 
 /** Build the Chat Completions request body for one parsed email. */
+/**
+ * The only switch that allows email data to leave for OpenAI. AI is opt-in: anything other than an
+ * explicit `enabled: true` (missing config, null, "true", 1) counts as disabled.
+ */
+function isEnabled(cfg) {
+  return Boolean(cfg && cfg.enabled === true);
+}
+
+/**
+ * Per-email decision used by workflow 03. When AI is disabled the result carries no request and only
+ * Gmail's short snippet, so nothing else about the email reaches the rest of the AI workflow.
+ */
+function prepare(parsed, cfg) {
+  const p = parsed || {};
+  if (!isEnabled(cfg)) return { skip: true, parsed: { snippet: p.snippet || '' } };
+  return { skip: false, request: buildChatRequest(p, cfg), parsed: { snippet: p.snippet || '' } };
+}
+
 function buildChatRequest(parsed, cfg) {
   const c = Object.assign({}, DEFAULTS, cfg || {});
   const body = text.truncate(parsed.body || parsed.snippet || '', c.max_input_chars, '\n[…تم اقتطاع باقي الرسالة]');
@@ -169,4 +187,4 @@ function fallbackSummary(parsed, reason) {
   };
 }
 
-module.exports = { SYSTEM_PROMPT, RESPONSE_SCHEMA, buildChatRequest, parseChatResponse, validateSummary, fallbackSummary };
+module.exports = { SYSTEM_PROMPT, RESPONSE_SCHEMA, isEnabled, prepare, buildChatRequest, parseChatResponse, validateSummary, fallbackSummary };
