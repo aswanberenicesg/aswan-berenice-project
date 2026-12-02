@@ -89,4 +89,9 @@ npm test        # tests 116, pass 116, fail 0
 
 حالة CI لآخر Commit بعد المراجعة:
 
-<!-- CI-STATUS-2 -->
+| Commit | Workflow | الوظائف (Jobs) | النتيجة |
+|---|---|---|---|
+| `36dc5c2` (الإصدار 2.1.0) | Apps Script edition ([run 46939789551](https://github.com/aswanberenicesg/aswan-berenice-project/actions/runs/46939789551)) | Bundle is up to date ← 116 اختبارًا ← Secret scan بكامل السجل | ✅ success |
+| `36dc5c2` | CI الأصلي ([run 46939790251](https://github.com/aswanberenicesg/aswan-berenice-project/actions/runs/46939790251)) | Unit, workflow and database tests (يشمل Secret scan) + End-to-end (n8n + PostgreSQL) | ✅ success |
+
+التشغيلات ظهرت بعد حوالي 9 دقائق من الرفع. هذا التقرير نفسه أُضيف في Commit لاحق يغيّر هذا الملف فقط؛ نتيجة CI عليه مذكورة في وصف PR 2.
