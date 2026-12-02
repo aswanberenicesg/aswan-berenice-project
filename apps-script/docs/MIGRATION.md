@@ -45,7 +45,7 @@
 | 17 | تهدئة تعديلات Docs | `modify_cooldown_minutes` | `applyCooldown_` | drive: cooldown | ✅ |
 | 18 | استبعاد Shared Drives | `includeItemsFromAllDrives=false` | `CHANGE_LIST_ARGS` + فلترة `driveId` | drive: Shared Drive filter | ✅ |
 | 19 | رمز صفحة Drive غير صالح | WF 08 `recover_drive` + مطابقة كاملة | `driveTokenReset_`: رمز جديد، اللقطات تبقى، مطابقة كاملة فورية + تنبيه | reconcile: rejected page token؛ drive: invalid token | ✅ (كان 🟡 في المراجعة الأولى) |
-| 20 | مطابقة دورية يومية 03:30 (Drive + Gmail 48 ساعة) | WF 08 reconcile | `22_drive_reconcile.gs`: `driveReconcileStep_` (قائمة كاملة ← تحقق من الغائب بـ files.get) و`gmailReconcile_`؛ قابلة للاستئناف؛ `DAILY_RECONCILE_TIME` | reconcile ×9 | ✅ مع فرقين: الحذف يُؤكَّد بـ 404 قبل الإشعار؛ Gmail يتوقف إن تجاوزت النافذة 150 رسالة. حذف البيانات القديمة (`purge_old`) غير لازم |
+| 20 | مطابقة دورية يومية 03:30 (Drive + Gmail 48 ساعة) | WF 08 reconcile | `22_drive_reconcile.gs`: `driveReconcileStep_` (قائمة كاملة ← تحقق من الغائب بـ files.get) و`gmailReconcileStep_` (`12_gmail_ledger.gs`: سجل تسليم + صفحات بنقاط استئناف، بلا حد للعدد منذ 2.2.0)؛ قابلة للاستئناف؛ `DAILY_RECONCILE_TIME` | reconcile ×9، gmail-reconcile ×8 (500 رسالة) | ✅ فرق واحد: الحذف يُؤكَّد بـ 404 قبل الإشعار. حذف البيانات القديمة (`purge_old`) غير لازم |
 | 21 | البوت: مالك واحد، رفض الغرباء بمعدل محدود | WF 07، `src/telegram/router.js` | `50_telegram.gs` `routeUpdate_`، `shouldAnswerStranger_` | telegram ×11 | ✅ |
 | 22 | الأوامر `/start /status /today /gmail /drive /help` + أسماء عربية | `views.js` | `viewStart_`…`viewDrive_` | telegram: every command | ✅ |
 | 23 | زر «التفاصيل» وأوامر `/g_<id>` `/d_<id>` | WF 07 callback | `55_details.gs`: زر inline، `callback_query` عبر Polling، سجل محدود في appDataFolder (200 لكل نوع، 14 يومًا)، إعادة بناء تفاصيل Gmail من Gmail محليًا | details ×11 | ✅ الرد خلال دقائق وليس فورًا؛ تفاصيل Drive الأقدم من 14 يومًا غير متاحة؛ لا زر على الرسالة المجمّعة |
@@ -61,7 +61,7 @@
 | 33 | حقول AI الإضافية (`important_info`، `important_dates`، `response_requests`) | `SUMMARY_SCHEMA` | حُذفت من المخطط (تظهر الإجراءات والمواعيد وطلب الرد فقط) | ai: validate | 🟡 مخرجات أقصر = تكلفة أقل؛ المطلوب الجديد لا يحتاجها |
 | 34 | منع تشغيلين متزامنين | أقفال PostgreSQL | `LockService` | runtime: lock ×3 | ✅ |
 | 35 | حدود التنفيذ والحصص | غير مطلوب في n8n | `hasTime_`، `QuotaError`، دفعات محدودة | runtime: budget، quota | ✅ جديد |
-| 36 | إعادة إرسال الإشعارات الفاشلة | WF 04 `delivery_retry_candidates` | العنصر يبقى في القائمة حتى يؤكد Telegram الاستلام؛ انتهاء المهلة يُعد «غير مؤكد» ولا يُعاد | runtime: timeout، network down | ✅ (المهلة الملتبسة: فقد محتمل بدل تكرار، موثق) |
+| 36 | إعادة إرسال الإشعارات الفاشلة | WF 04 `delivery_retry_candidates` | العنصر يبقى في القائمة حتى يؤكد Telegram الاستلام؛ 3 محاولات في التشغيل ثم تراجع 10←60 دقيقة؛ عدادات التسليم في `/status`؛ انتهاء المهلة يُعد «غير مؤكد» ولا يُعاد | telegram-delivery ×5، runtime: timeout، network down | ✅ (المهلة الملتبسة: فقد محتمل بدل تكرار، موثق) |
 
 ## 4. خطوات الترحيل الموصى بها
 

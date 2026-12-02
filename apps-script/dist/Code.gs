@@ -13,7 +13,7 @@
  */
 
 var APP_NAME = 'Aswan Berenice Project';
-var APP_VERSION = '2.1.0-gas';
+var APP_VERSION = '2.2.0-gas';
 
 /** Defaults for every documented setting. Values in Script Properties override them. */
 var CONFIG_DEFAULTS = {
@@ -510,6 +510,7 @@ var RUN_ = { start: 0, budget: LIMITS.RUN_BUDGET_MS };
 function startRun_(budgetMs) {
   RUN_.start = Date.now();
   RUN_.budget = budgetMs || LIMITS.RUN_BUDGET_MS;
+  RUN_.tgFailed = false;
 }
 
 /** True while there is still time to start another unit of work in this execution. */
@@ -983,6 +984,9 @@ function gmailInit_() {
   map[GMAIL_KEYS.queue] = [];
   map[GMAIL_KEYS.lastSync] = new Date().toISOString();
   map['state.gmail.baselineAt'] = new Date().toISOString(); // the daily reconciliation never looks earlier
+  map['state.gmail.ledgerSince'] = new Date().toISOString();
+  map['state.gmail.reconcile'] = null;
+  map['state.gmail.reconcileDay'] = dateKey_(new Date(), getConfig_().tz); // first daily review: tomorrow
   commit_(map);
   logInfo_('gmail cursor initialized');
   return String(profile.historyId);
@@ -1068,11 +1072,13 @@ function mergeQueue_(queue, ids, seenRing) {
   var out = queue.slice();
   ids.forEach(function (id) { if (!have[id]) { have[id] = true; out.push(id); } });
   var overflow = 0;
+  var dropped = [];
   if (out.length > LIMITS.GMAIL_PENDING_MAX) {
     overflow = out.length - LIMITS.GMAIL_PENDING_MAX;
+    dropped = out.slice(0, overflow);
     out = out.slice(overflow);
   }
-  return { queue: out, overflow: overflow };
+  return { queue: out, overflow: overflow, dropped: dropped };
 }
 
 /** One monitoring pass. Returns {queued, notified, skipped, remaining}. */
@@ -1083,7 +1089,8 @@ function gmailTick_(cfg) {
     gmailInit_();
     return { queued: 0, notified: 0, skipped: 0, remaining: 0, initialized: true };
   }
-  recoverInflight_('gmail', GMAIL_KEYS.seen, LIMITS.GMAIL_SEEN_MAX);
+  var recovered = recoverInflight_('gmail', GMAIL_KEYS.seen, LIMITS.GMAIL_SEEN_MAX);
+  if (recovered) ledgerNote_([recovered]);
 
   // 1. Collect new ids and advance the cursor together with the queue.
   var collected;
@@ -1101,10 +1108,17 @@ function gmailTick_(cfg) {
   map[GMAIL_KEYS.lastSync] = new Date().toISOString();
   if (merged.overflow) map[GMAIL_KEYS.overflow] = String(merged.overflow + Number(p.getProperty(GMAIL_KEYS.overflow) || 0));
   commit_(map);
+  // Skipped on purpose (reported to the owner as a count): the daily review must not bring them back.
+  if (merged.dropped.length) ledgerNote_(merged.dropped);
 
   var queue = merged.queue;
   var result = { queued: collected.ids.length, notified: 0, skipped: 0, remaining: queue.length };
 
+  if (deliveryPaused_()) {
+    // Telegram failed in the previous runs: wait (bounded backoff); everything stays queued.
+    result.deferred = 'telegram_backoff';
+    return result;
+  }
   var overflow = Number(p.getProperty(GMAIL_KEYS.overflow) || 0);
   if (overflow) {
     var note = '⚠️ <b>وصل عدد كبير من الرسائل دفعة واحدة.</b>\nتم تجاوز ' + overflow +
@@ -1135,6 +1149,7 @@ function gmailTick_(cfg) {
       skip[GMAIL_KEYS.queue] = queue;
       skip[GMAIL_KEYS.seen] = pushBounded_(seenRing, [id], LIMITS.GMAIL_SEEN_MAX);
       commit_(skip);
+      ledgerNote_([id]);
       result.skipped++;
       continue;
     }
@@ -1161,7 +1176,9 @@ function gmailTick_(cfg) {
       done[GMAIL_KEYS.queue] = queue;
       done[GMAIL_KEYS.seen] = pushBounded_(getJson_(GMAIL_KEYS.seen, []), [id], LIMITS.GMAIL_SEEN_MAX);
       done[inflightKey_('gmail')] = null;
+      if (sent.uncertain) done['ring.tg.uncertain'] = pushBounded_(getJson_('ring.tg.uncertain', []), ['g:' + id], 20);
       commit_(done);
+      ledgerNote_([id]);
       if (sent.ok) result.notified++;
       else { result.skipped++; logError_('gmail notification rejected by Telegram; skipped', { status: sent.status }); }
       continue;
@@ -1174,10 +1191,172 @@ function gmailTick_(cfg) {
   }
   result.remaining = queue.length;
   if (hasTime_(60000)) {
-    var rec = gmailReconcile_(cfg);
+    var rec = gmailReconcileStep_(cfg);
     if (rec) { result.reconcile = rec; result.remaining = getJson_(GMAIL_KEYS.queue, []).length; }
   }
   return result;
+}
+
+// ===== 12_gmail_ledger.gs =====
+/**
+ * Gmail delivery ledger and the Gmail part of the daily reconciliation.
+ *
+ * Why a ledger: the "seen" ring in Script Properties holds only the last 400 message ids (9 KB value
+ * limit). The 2.1.0 daily review therefore refused to run when the 48-hour window held more than 150
+ * messages, because older notified ids could have left the ring and been sent again.
+ *
+ * The ledger is a JSON file in the private appDataFolder ("aswan-gmail-ledger.json") holding every
+ * message id handled (notified, skipped or rejected) during the last 7 days, up to 20,000 ids.
+ * Ids are buffered during a run and written once at the end of the run (tick → flushLedger_). Ids of
+ * a run that died before the flush are still in the ring (written atomically per message), so
+ * ring ∪ ledger ∪ queue always covers every handled message.
+ *
+ * Reconciliation (no size limit any more): pages of messages.list for the window
+ * [max(monitoring start, ledger start, now − 48 h), now] are read in order; ids that are in none of
+ * ring / ledger / queue are appended to the queue in the SAME setProperties call that stores the next
+ * page token (checkpoint). A run stops paging when its time budget is used or the queue is getting
+ * full; the next run continues from the stored page token. Normal notification batching
+ * (GMAIL_MAX_PER_RUN per run) then delivers the queue over the following runs.
+ */
+
+var LEDGER_FILE = 'aswan-gmail-ledger.json';
+var LEDGER_KEYS = { fileId: 'state.gmail.ledgerFileId', since: 'state.gmail.ledgerSince' };
+var LEDGER_MAX_AGE_MS = 7 * 86400000;
+var LEDGER_MAX_IDS = 20000;
+var LEDGER_BUFFER_ = {};
+var GMAIL_RECONCILE_WINDOW_MS = 48 * 3600000;
+var GMAIL_RECONCILE_PAGE = 100;
+var GMAIL_RECONCILE_QUEUE_ROOM = 300; // stop paging while the queue holds this many ids (cap 400)
+
+/** Record handled message ids (written at the end of the run). */
+function ledgerNote_(ids) {
+  var now = Date.now();
+  (ids || []).forEach(function (id) { if (id) LEDGER_BUFFER_[id] = now; });
+}
+
+/** Write buffered ids: one read + one write, only when something is new. Never throws (except QuotaError). */
+function flushLedger_() {
+  var ids = Object.keys(LEDGER_BUFFER_);
+  if (!ids.length) return 0;
+  try {
+    var p = props_();
+    var file = appDataLoad_(LEDGER_FILE, LEDGER_KEYS.fileId) || { v: 1, ids: {} };
+    var all = file.ids || {};
+    var oldest = Date.now();
+    ids.forEach(function (id) { all[id] = LEDGER_BUFFER_[id]; oldest = Math.min(oldest, LEDGER_BUFFER_[id]); });
+    var cutoff = Date.now() - LEDGER_MAX_AGE_MS;
+    var keep = Object.keys(all).filter(function (id) { return all[id] >= cutoff; })
+      .sort(function (a, b) { return all[b] - all[a]; }).slice(0, LEDGER_MAX_IDS);
+    var out = {};
+    keep.forEach(function (id) { out[id] = all[id]; });
+    file.ids = out;
+    appDataSave_(LEDGER_FILE, LEDGER_KEYS.fileId, file);
+    // The ledger is complete only from the moment it started: older mail is never re-checked.
+    if (!p.getProperty(LEDGER_KEYS.since)) p.setProperty(LEDGER_KEYS.since, new Date(oldest).toISOString());
+    LEDGER_BUFFER_ = {};
+    return ids.length;
+  } catch (e) {
+    if (e instanceof QuotaError) throw e;
+    logWarn_('gmail ledger not saved; the ring still protects recent messages', { error: String(e && e.message) });
+    return 0;
+  }
+}
+
+/**
+ * Read the ledger. Returns {ids} or null when it cannot be trusted (file lost after it existed);
+ * throws on read errors so the reconciliation retries later.
+ */
+function ledgerLoad_() {
+  var p = props_();
+  var hadFile = !!p.getProperty(LEDGER_KEYS.fileId);
+  var file = appDataLoad_(LEDGER_FILE, LEDGER_KEYS.fileId);
+  var ids = Object.assign({}, (file && file.ids) || {}, LEDGER_BUFFER_);
+  if (!file && hadFile) return null;
+  return { ids: ids };
+}
+
+/**
+ * One step of the Gmail reconciliation (resumable). Returns null when nothing is due, else a report.
+ */
+function gmailReconcileStep_(cfg) {
+  var p = props_();
+  var run = getJson_(RECONCILE_KEYS.gmailRun, null);
+  if (!run) {
+    var day = reconcileDueDay_(new Date(), p.getProperty(RECONCILE_KEYS.gmailDay), cfg);
+    if (!day) return null;
+    var baseline = Date.parse(p.getProperty(RECONCILE_KEYS.gmailBaseline) || '');
+    var ledgerSince = Date.parse(p.getProperty(LEDGER_KEYS.since) || '');
+    if (isNaN(baseline) || isNaN(ledgerSince)) {
+      // Upgraded from an older version: protection starts now, so older mail is never re-notified.
+      var init = {};
+      if (isNaN(baseline)) init[RECONCILE_KEYS.gmailBaseline] = new Date().toISOString();
+      if (isNaN(ledgerSince)) init[LEDGER_KEYS.since] = new Date().toISOString();
+      init[RECONCILE_KEYS.gmailDay] = day;
+      commit_(init);
+      return { skipped: 'protection_starts_now' };
+    }
+    var since = Math.max(baseline, ledgerSince, Date.now() - GMAIL_RECONCILE_WINDOW_MS);
+    run = { day: day, since: Math.floor(since / 1000), pageToken: null, pages: 0, listed: 0, queued: 0, restarts: 0 };
+    var start = {};
+    start[RECONCILE_KEYS.gmailRun] = run;
+    start[RECONCILE_KEYS.gmailDay] = day;
+    commit_(start);
+  }
+
+  var ledger = ledgerLoad_();
+  if (!ledger) {
+    // The ledger file disappeared: restart protection from now instead of risking duplicates.
+    var lost = {};
+    lost[RECONCILE_KEYS.gmailRun] = null;
+    lost[LEDGER_KEYS.since] = new Date().toISOString();
+    lost[LEDGER_KEYS.fileId] = null;
+    commit_(lost);
+    logWarn_('gmail ledger missing; reconciliation skipped and protection restarted');
+    return { skipped: 'ledger_missing' };
+  }
+
+  var q = gmailFallbackQuery_(run.since, cfg.gmail);
+  var report = { pages: 0, listed: 0, queued: 0, done: false };
+  while (hasTime_(60000)) {
+    var queue = getJson_(GMAIL_KEYS.queue, []);
+    if (queue.length >= GMAIL_RECONCILE_QUEUE_ROOM) { report.waiting = 'queue_full'; break; }
+    var args = { q: q, maxResults: GMAIL_RECONCILE_PAGE, includeSpamTrash: !!(cfg.gmail.includeSpam || cfg.gmail.includeTrash) };
+    if (run.pageToken) args.pageToken = run.pageToken;
+    var page;
+    try {
+      page = withRetry_(function () { return Gmail.Users.Messages.list('me', args); }, 'gmail.messages.list');
+    } catch (e) {
+      if (e.kind !== 'invalid_token' || !run.pageToken || run.restarts >= 3) throw e;
+      // Page token expired between runs: start the listing again (already queued/handled ids are skipped).
+      run.pageToken = null;
+      run.restarts++;
+      setJson_(RECONCILE_KEYS.gmailRun, run);
+      continue;
+    }
+    var have = {};
+    queue.concat(getJson_(GMAIL_KEYS.seen, [])).forEach(function (id) { have[id] = true; });
+    var fresh = [];
+    (page.messages || []).forEach(function (m) {
+      if (m && m.id && !have[m.id] && !ledger.ids[m.id]) { have[m.id] = true; fresh.push(m.id); }
+    });
+    fresh.reverse(); // the list is newest first
+    run.pages++;
+    run.listed += (page.messages || []).length;
+    run.queued += fresh.length;
+    run.pageToken = page.nextPageToken || null;
+    report.pages++;
+    report.listed += (page.messages || []).length;
+    report.queued += fresh.length;
+    // Checkpoint: the new ids and the next page token are stored in ONE write.
+    var map = {};
+    map[GMAIL_KEYS.queue] = queue.concat(fresh);
+    map[RECONCILE_KEYS.gmailRun] = run.pageToken ? run : null;
+    commit_(map);
+    if (!run.pageToken) { report.done = true; break; }
+  }
+  if (report.done && run.queued) logWarn_('gmail reconciliation queued missed messages', { count: run.queued, listed: run.listed });
+  report.totalQueued = run.queued;
+  return report;
 }
 
 // ===== 20_drive_classify.gs =====
@@ -1676,6 +1855,7 @@ function applyCooldown_(events, cool, minutes) {
 function driveDispatch_(state, cfg) {
   recoverInflight_('drive', DRIVE_KEYS.sent, LIMITS.DRIVE_SENT_MAX);
   if (!state.pending.length) return false;
+  if (deliveryPaused_()) return false; // Telegram backoff: events stay pending in the state file
   var sentRing = getJson_(DRIVE_KEYS.sent, []);
   var fresh = state.pending.filter(function (e) { return sentRing.indexOf(hashKey_(e.event_key)) === -1; });
   var before = state.pending.length;
@@ -1726,6 +1906,7 @@ function driveDispatch_(state, cfg) {
       throw telegramError_(res);
     }
     var done = res.ok ? driveStatsUpdate_([e], cfg) : {};
+    if (res.uncertain) done['ring.tg.uncertain'] = pushBounded_(getJson_('ring.tg.uncertain', []), ['d:' + driveRef_(e)], 20);
     done[DRIVE_KEYS.sent] = pushBounded_(getJson_(DRIVE_KEYS.sent, []), [h], LIMITS.DRIVE_SENT_MAX);
     done[inflightKey_('drive')] = null;
     commit_(done);
@@ -1821,9 +2002,8 @@ var RECONCILE_KEYS = {
   driveActive: 'state.drive.reconcileActive',
   gmailDay: 'state.gmail.reconcileDay',
   gmailBaseline: 'state.gmail.baselineAt',
+  gmailRun: 'state.gmail.reconcile',
 };
-var GMAIL_RECONCILE_WINDOW_MS = 48 * 3600000;
-var GMAIL_RECONCILE_MAX = 150;
 
 /** Today's key when the daily reconciliation is due (time passed and not yet started today), else null. */
 function reconcileDueDay_(now, lastDay, cfg) {
@@ -1936,55 +2116,7 @@ function driveTokenReset_(state) {
   if (!state.rec || state.rec.reason !== 'token_reset') state.rec = newReconcile_(state.recDay || '', 'token_reset');
 }
 
-// ----------------------------------------------------------------------------- Gmail
-
-/**
- * Once a day, list INBOX mail of the last 48 hours (never before monitoring started) and queue any
- * message that was neither notified nor queued. Mirrors the n8n reconcile; guarded so it can never
- * re-notify: it does nothing when more than GMAIL_RECONCILE_MAX messages are in the window (the
- * "seen" ring of 400 ids then may no longer cover the window).
- */
-function gmailReconcile_(cfg) {
-  var p = props_();
-  var day = reconcileDueDay_(new Date(), p.getProperty(RECONCILE_KEYS.gmailDay), cfg);
-  if (!day) return null;
-  var baseline = Date.parse(p.getProperty(RECONCILE_KEYS.gmailBaseline) || '');
-  if (isNaN(baseline)) {
-    // Installed before this setting existed: start the window now, so older mail is never notified.
-    p.setProperty(RECONCILE_KEYS.gmailBaseline, new Date().toISOString());
-    p.setProperty(RECONCILE_KEYS.gmailDay, day);
-    return { skipped: 'no_baseline' };
-  }
-  var since = Math.max(baseline, Date.now() - GMAIL_RECONCILE_WINDOW_MS);
-  var q = gmailFallbackQuery_(since / 1000, cfg.gmail);
-  var ids = [];
-  var pageToken = null;
-  for (var i = 0; i < 3; i++) {
-    var args = { q: q, maxResults: 100, includeSpamTrash: !!(cfg.gmail.includeSpam || cfg.gmail.includeTrash) };
-    if (pageToken) args.pageToken = pageToken;
-    var page = withRetry_(function () { return Gmail.Users.Messages.list('me', args); }, 'gmail.messages.list');
-    (page.messages || []).forEach(function (m) { if (ids.indexOf(m.id) === -1) ids.push(m.id); });
-    pageToken = page.nextPageToken;
-    if (!pageToken || ids.length > GMAIL_RECONCILE_MAX) break;
-  }
-  var result = { listed: ids.length, queued: 0 };
-  if (ids.length > GMAIL_RECONCILE_MAX || pageToken) {
-    logWarn_('gmail reconciliation skipped: too many messages in the window', { listed: ids.length });
-    result.skipped = 'too_many';
-  } else {
-    var queue = getJson_(GMAIL_KEYS.queue, []);
-    var merged = mergeQueue_(queue, ids.reverse(), getJson_(GMAIL_KEYS.seen, []));
-    result.queued = merged.queue.length - queue.length;
-    var map = {};
-    map[GMAIL_KEYS.queue] = merged.queue;
-    map[RECONCILE_KEYS.gmailDay] = day;
-    commit_(map);
-    if (result.queued) logWarn_('gmail reconciliation queued missed messages', { count: result.queued });
-    return result;
-  }
-  p.setProperty(RECONCILE_KEYS.gmailDay, day);
-  return result;
-}
+// The Gmail part of the daily reconciliation lives in 12_gmail_ledger.gs.
 
 // ===== 30_ai.gs =====
 /**
@@ -2450,6 +2582,12 @@ function htmlToPlain_(html) {
  *   otherwise not delivered; retry later (rate limit, 5xx, network, bad token, chat not found)
  */
 function telegramSend_(cfg, chatId, html, extra) {
+  var r = telegramSendOnce_(cfg, chatId, html, extra);
+  noteDelivery_(r);
+  return r;
+}
+
+function telegramSendOnce_(cfg, chatId, html, extra) {
   var payload = Object.assign({
     chat_id: String(chatId),
     text: html,
@@ -2461,7 +2599,6 @@ function telegramSend_(cfg, chatId, html, extra) {
     // Unknown whether Telegram delivered it. Counted as delivered: a missing notification is less
     // harmful than a duplicate, and the item stays visible in /gmail, /drive and the daily digest.
     logWarn_('telegram sendMessage timed out; counted as delivered to avoid a duplicate');
-    bumpCounter_('telegram.uncertain');
     return { ok: true, uncertain: true, status: 0 };
   }
   if (!res.ok && res.status === 400 && /can't parse entities|unsupported start tag|can't find end/i.test(res.text)) {
@@ -2476,6 +2613,44 @@ function telegramSend_(cfg, chatId, html, extra) {
   var fatal = res.status === 401 || res.status === 403 || (res.status === 400 && /chat not found|user not found|bot was blocked/i.test(description));
   var drop = res.status === 400 && !fatal;
   return { ok: false, drop: drop, fatal: fatal, status: res.status, description: description };
+}
+
+// ------------------------------------------------------------------------------------ delivery state
+
+/**
+ * Delivery bookkeeping shared by every notification type.
+ * Items waiting for delivery are never held in memory: Gmail ids stay in q.gmail and Drive events in
+ * the Drive state file until Telegram confirms (those ARE the persistent delivery queues).
+ * Here we keep: counters (delivered / failed attempts / rejected / uncertain) and a bounded backoff
+ * after consecutive failures, so an outage does not burn the daily UrlFetch quota every 5 minutes.
+ */
+var DELIVERY_KEY = 'state.tg.delivery';
+var DELIVERY_BACKOFF_MIN = [0, 0, 10, 20, 40, 60]; // minutes, by number of consecutive failed runs
+
+function deliveryState_() {
+  return getJson_(DELIVERY_KEY, { fails: 0, until: 0 });
+}
+
+/** True while notifications should wait (they stay queued; commands are still answered). */
+function deliveryPaused_() {
+  if (RUN_.tgFailed) return true; // already failed in this run: the other components wait too
+  var d = deliveryState_();
+  return !!d.until && Date.now() < d.until;
+}
+
+function noteDelivery_(res) {
+  var d = deliveryState_();
+  if (res.ok) {
+    bumpCounter_(res.uncertain ? 'telegram.uncertain' : 'tg.delivered');
+    if (d.fails || d.until) setJson_(DELIVERY_KEY, { fails: 0, until: 0, lastOkAt: new Date().toISOString() });
+    return;
+  }
+  if (res.drop) { bumpCounter_('tg.rejected'); return; }
+  bumpCounter_('tg.failed');
+  RUN_.tgFailed = true;
+  var fails = (d.fails || 0) + 1;
+  var wait = DELIVERY_BACKOFF_MIN[Math.min(fails, DELIVERY_BACKOFF_MIN.length - 1)];
+  setJson_(DELIVERY_KEY, { fails: fails, until: wait ? Date.now() + wait * 60000 : 0, lastError: String(res.status || 'network'), lastFailAt: new Date().toISOString() });
 }
 
 function telegramError_(res) {
@@ -2602,8 +2777,13 @@ function viewStatus_(cfg) {
   if (!cfg.reconcile.enabled) L.push('🔄 <b>المطابقة اليومية:</b> معطّلة');
   else L.push('🔄 <b>المطابقة اليومية:</b> ' + (p.getProperty(RECONCILE_KEYS.driveActive) === 'true' ? 'جارية الآن' :
     'آخرها ' + escapeHtml_(p.getProperty(RECONCILE_KEYS.driveDay) || 'لم تتم بعد')) + ' (يوميًا ' + pad2_(cfg.reconcile.hour) + ':' + pad2_(cfg.reconcile.minute) + ')');
-  var uncertain = getJson_('state.counters', {})['telegram.uncertain'] || 0;
-  if (uncertain) L.push('🟡 <b>إشعارات غير مؤكدة الوصول (انتهت المهلة):</b> ' + uncertain);
+  var c = getJson_('state.counters', {});
+  L.push('📨 <b>التسليم:</b> وصل ' + (c['tg.delivered'] || 0) + '، محاولات فاشلة (أُعيدت لاحقًا) ' + (c['tg.failed'] || 0) +
+    '، رفضتها Telegram ' + (c['tg.rejected'] || 0) + '، غير مؤكد ' + ((c['telegram.uncertain'] || 0) + (c.uncertainDeliveries || 0)));
+  var dl = deliveryState_();
+  if (dl.until && Date.now() < dl.until) L.push('⏳ <b>Telegram لا يستجيب:</b> الإشعارات محفوظة وستُرسل بعد ' + escapeHtml_(formatTime_(new Date(dl.until), tz)));
+  var unsure = getJson_('ring.tg.uncertain', []).slice(-5).reverse();
+  if (unsure.length) L.push('🟡 <b>آخر إشعارات غير مؤكدة الوصول:</b> ' + unsure.map(function (r) { return '/' + r.replace(':', '_'); }).join(' '));
   var errs = errorsLast24h_();
   L.push((errs ? '🟡' : '🟢') + ' <b>أخطاء آخر 24 ساعة:</b> ' + errs);
   L.push('⏱️ <b>التشغيل المجدول:</b> كل ' + cfg.pollMinutes + ' دقائق');
@@ -3069,6 +3249,7 @@ function digestTick_(cfg, now) {
     bumpCounter_('uncertainDeliveries');
     return 'recovered';
   }
+  if (deliveryPaused_()) return 'deferred';
   var html = formatDigest_(loadDigest_(), d.targetDay, d.late, cfg);
   markInflight_('digest', key);
   var res = telegramSend_(cfg, cfg.ownerId, html);
@@ -3196,6 +3377,7 @@ function tick() {
       report.quota = 'exhausted';
     } finally {
       try { report.details = flushDetails_(); } catch (e3) { report.details = 'not_saved'; }
+      try { report.ledger = flushLedger_(); } catch (e4) { report.ledger = 'not_saved'; }
     }
     return 'ok';
   }, 1000);

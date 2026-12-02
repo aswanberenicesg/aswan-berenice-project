@@ -80,6 +80,7 @@ var RUN_ = { start: 0, budget: LIMITS.RUN_BUDGET_MS };
 function startRun_(budgetMs) {
   RUN_.start = Date.now();
   RUN_.budget = budgetMs || LIMITS.RUN_BUDGET_MS;
+  RUN_.tgFailed = false;
 }
 
 /** True while there is still time to start another unit of work in this execution. */

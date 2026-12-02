@@ -6,7 +6,7 @@
  */
 
 var APP_NAME = 'Aswan Berenice Project';
-var APP_VERSION = '2.1.0-gas';
+var APP_VERSION = '2.2.0-gas';
 
 /** Defaults for every documented setting. Values in Script Properties override them. */
 var CONFIG_DEFAULTS = {

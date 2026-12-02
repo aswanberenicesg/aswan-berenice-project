@@ -29,6 +29,12 @@ function htmlToPlain_(html) {
  *   otherwise not delivered; retry later (rate limit, 5xx, network, bad token, chat not found)
  */
 function telegramSend_(cfg, chatId, html, extra) {
+  var r = telegramSendOnce_(cfg, chatId, html, extra);
+  noteDelivery_(r);
+  return r;
+}
+
+function telegramSendOnce_(cfg, chatId, html, extra) {
   var payload = Object.assign({
     chat_id: String(chatId),
     text: html,
@@ -40,7 +46,6 @@ function telegramSend_(cfg, chatId, html, extra) {
     // Unknown whether Telegram delivered it. Counted as delivered: a missing notification is less
     // harmful than a duplicate, and the item stays visible in /gmail, /drive and the daily digest.
     logWarn_('telegram sendMessage timed out; counted as delivered to avoid a duplicate');
-    bumpCounter_('telegram.uncertain');
     return { ok: true, uncertain: true, status: 0 };
   }
   if (!res.ok && res.status === 400 && /can't parse entities|unsupported start tag|can't find end/i.test(res.text)) {
@@ -55,6 +60,44 @@ function telegramSend_(cfg, chatId, html, extra) {
   var fatal = res.status === 401 || res.status === 403 || (res.status === 400 && /chat not found|user not found|bot was blocked/i.test(description));
   var drop = res.status === 400 && !fatal;
   return { ok: false, drop: drop, fatal: fatal, status: res.status, description: description };
+}
+
+// ------------------------------------------------------------------------------------ delivery state
+
+/**
+ * Delivery bookkeeping shared by every notification type.
+ * Items waiting for delivery are never held in memory: Gmail ids stay in q.gmail and Drive events in
+ * the Drive state file until Telegram confirms (those ARE the persistent delivery queues).
+ * Here we keep: counters (delivered / failed attempts / rejected / uncertain) and a bounded backoff
+ * after consecutive failures, so an outage does not burn the daily UrlFetch quota every 5 minutes.
+ */
+var DELIVERY_KEY = 'state.tg.delivery';
+var DELIVERY_BACKOFF_MIN = [0, 0, 10, 20, 40, 60]; // minutes, by number of consecutive failed runs
+
+function deliveryState_() {
+  return getJson_(DELIVERY_KEY, { fails: 0, until: 0 });
+}
+
+/** True while notifications should wait (they stay queued; commands are still answered). */
+function deliveryPaused_() {
+  if (RUN_.tgFailed) return true; // already failed in this run: the other components wait too
+  var d = deliveryState_();
+  return !!d.until && Date.now() < d.until;
+}
+
+function noteDelivery_(res) {
+  var d = deliveryState_();
+  if (res.ok) {
+    bumpCounter_(res.uncertain ? 'telegram.uncertain' : 'tg.delivered');
+    if (d.fails || d.until) setJson_(DELIVERY_KEY, { fails: 0, until: 0, lastOkAt: new Date().toISOString() });
+    return;
+  }
+  if (res.drop) { bumpCounter_('tg.rejected'); return; }
+  bumpCounter_('tg.failed');
+  RUN_.tgFailed = true;
+  var fails = (d.fails || 0) + 1;
+  var wait = DELIVERY_BACKOFF_MIN[Math.min(fails, DELIVERY_BACKOFF_MIN.length - 1)];
+  setJson_(DELIVERY_KEY, { fails: fails, until: wait ? Date.now() + wait * 60000 : 0, lastError: String(res.status || 'network'), lastFailAt: new Date().toISOString() });
 }
 
 function telegramError_(res) {
@@ -181,8 +224,13 @@ function viewStatus_(cfg) {
   if (!cfg.reconcile.enabled) L.push('🔄 <b>المطابقة اليومية:</b> معطّلة');
   else L.push('🔄 <b>المطابقة اليومية:</b> ' + (p.getProperty(RECONCILE_KEYS.driveActive) === 'true' ? 'جارية الآن' :
     'آخرها ' + escapeHtml_(p.getProperty(RECONCILE_KEYS.driveDay) || 'لم تتم بعد')) + ' (يوميًا ' + pad2_(cfg.reconcile.hour) + ':' + pad2_(cfg.reconcile.minute) + ')');
-  var uncertain = getJson_('state.counters', {})['telegram.uncertain'] || 0;
-  if (uncertain) L.push('🟡 <b>إشعارات غير مؤكدة الوصول (انتهت المهلة):</b> ' + uncertain);
+  var c = getJson_('state.counters', {});
+  L.push('📨 <b>التسليم:</b> وصل ' + (c['tg.delivered'] || 0) + '، محاولات فاشلة (أُعيدت لاحقًا) ' + (c['tg.failed'] || 0) +
+    '، رفضتها Telegram ' + (c['tg.rejected'] || 0) + '، غير مؤكد ' + ((c['telegram.uncertain'] || 0) + (c.uncertainDeliveries || 0)));
+  var dl = deliveryState_();
+  if (dl.until && Date.now() < dl.until) L.push('⏳ <b>Telegram لا يستجيب:</b> الإشعارات محفوظة وستُرسل بعد ' + escapeHtml_(formatTime_(new Date(dl.until), tz)));
+  var unsure = getJson_('ring.tg.uncertain', []).slice(-5).reverse();
+  if (unsure.length) L.push('🟡 <b>آخر إشعارات غير مؤكدة الوصول:</b> ' + unsure.map(function (r) { return '/' + r.replace(':', '_'); }).join(' '));
   var errs = errorsLast24h_();
   L.push((errs ? '🟡' : '🟢') + ' <b>أخطاء آخر 24 ساعة:</b> ' + errs);
   L.push('⏱️ <b>التشغيل المجدول:</b> كل ' + cfg.pollMinutes + ' دقائق');

@@ -185,7 +185,7 @@ test('Gmail: a message the History feed missed in the last 48 h is queued and no
   assert.equal(texts.filter((t) => t.includes('Normal mail')).length, 1, 'already-notified mail is not sent again');
 });
 
-test('Gmail: mail from before monitoring started is never picked up; too many messages -> skipped safely', () => {
+test('Gmail: mail from before monitoring started is never picked up by the daily review', () => {
   const w = createWorld();
   w.configure();
   w.gmail.deliver(gmailMessage({ subject: 'Before install', text: 'x' }));
@@ -197,12 +197,4 @@ test('Gmail: mail from before monitoring started is never picked up; too many me
   w.clock.advance(300000);
   w.run('tick()');
   assert.ok(!w.sentTexts().some((t) => t.includes('Before install')));
-
-  const busy = ready();
-  busy.run('tick()');
-  for (let i = 0; i < 160; i++) { busy.gmail.deliver(gmailMessage({ subject: 'Bulk ' + i, text: 'x' })); busy.gmail.history.pop(); }
-  busy.clock.set(DUE);
-  busy.run('tick()');
-  assert.equal(JSON.parse(busy.props['q.gmail'] || '[]').length, 0, 'nothing queued when the window is larger than the safe limit');
-  assert.equal(busy.props['state.gmail.reconcileDay'], '2026-12-03');
 });

@@ -113,6 +113,7 @@ function tick() {
       report.quota = 'exhausted';
     } finally {
       try { report.details = flushDetails_(); } catch (e3) { report.details = 'not_saved'; }
+      try { report.ledger = flushLedger_(); } catch (e4) { report.ledger = 'not_saved'; }
     }
     return 'ok';
   }, 1000);

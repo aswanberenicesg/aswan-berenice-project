@@ -55,6 +55,7 @@ function digestTick_(cfg, now) {
     bumpCounter_('uncertainDeliveries');
     return 'recovered';
   }
+  if (deliveryPaused_()) return 'deferred';
   var html = formatDigest_(loadDigest_(), d.targetDay, d.late, cfg);
   markInflight_('digest', key);
   var res = telegramSend_(cfg, cfg.ownerId, html);

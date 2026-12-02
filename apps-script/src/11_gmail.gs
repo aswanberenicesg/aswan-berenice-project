@@ -26,6 +26,9 @@ function gmailInit_() {
   map[GMAIL_KEYS.queue] = [];
   map[GMAIL_KEYS.lastSync] = new Date().toISOString();
   map['state.gmail.baselineAt'] = new Date().toISOString(); // the daily reconciliation never looks earlier
+  map['state.gmail.ledgerSince'] = new Date().toISOString();
+  map['state.gmail.reconcile'] = null;
+  map['state.gmail.reconcileDay'] = dateKey_(new Date(), getConfig_().tz); // first daily review: tomorrow
   commit_(map);
   logInfo_('gmail cursor initialized');
   return String(profile.historyId);
@@ -111,11 +114,13 @@ function mergeQueue_(queue, ids, seenRing) {
   var out = queue.slice();
   ids.forEach(function (id) { if (!have[id]) { have[id] = true; out.push(id); } });
   var overflow = 0;
+  var dropped = [];
   if (out.length > LIMITS.GMAIL_PENDING_MAX) {
     overflow = out.length - LIMITS.GMAIL_PENDING_MAX;
+    dropped = out.slice(0, overflow);
     out = out.slice(overflow);
   }
-  return { queue: out, overflow: overflow };
+  return { queue: out, overflow: overflow, dropped: dropped };
 }
 
 /** One monitoring pass. Returns {queued, notified, skipped, remaining}. */
@@ -126,7 +131,8 @@ function gmailTick_(cfg) {
     gmailInit_();
     return { queued: 0, notified: 0, skipped: 0, remaining: 0, initialized: true };
   }
-  recoverInflight_('gmail', GMAIL_KEYS.seen, LIMITS.GMAIL_SEEN_MAX);
+  var recovered = recoverInflight_('gmail', GMAIL_KEYS.seen, LIMITS.GMAIL_SEEN_MAX);
+  if (recovered) ledgerNote_([recovered]);
 
   // 1. Collect new ids and advance the cursor together with the queue.
   var collected;
@@ -144,10 +150,17 @@ function gmailTick_(cfg) {
   map[GMAIL_KEYS.lastSync] = new Date().toISOString();
   if (merged.overflow) map[GMAIL_KEYS.overflow] = String(merged.overflow + Number(p.getProperty(GMAIL_KEYS.overflow) || 0));
   commit_(map);
+  // Skipped on purpose (reported to the owner as a count): the daily review must not bring them back.
+  if (merged.dropped.length) ledgerNote_(merged.dropped);
 
   var queue = merged.queue;
   var result = { queued: collected.ids.length, notified: 0, skipped: 0, remaining: queue.length };
 
+  if (deliveryPaused_()) {
+    // Telegram failed in the previous runs: wait (bounded backoff); everything stays queued.
+    result.deferred = 'telegram_backoff';
+    return result;
+  }
   var overflow = Number(p.getProperty(GMAIL_KEYS.overflow) || 0);
   if (overflow) {
     var note = '⚠️ <b>وصل عدد كبير من الرسائل دفعة واحدة.</b>\nتم تجاوز ' + overflow +
@@ -178,6 +191,7 @@ function gmailTick_(cfg) {
       skip[GMAIL_KEYS.queue] = queue;
       skip[GMAIL_KEYS.seen] = pushBounded_(seenRing, [id], LIMITS.GMAIL_SEEN_MAX);
       commit_(skip);
+      ledgerNote_([id]);
       result.skipped++;
       continue;
     }
@@ -204,7 +218,9 @@ function gmailTick_(cfg) {
       done[GMAIL_KEYS.queue] = queue;
       done[GMAIL_KEYS.seen] = pushBounded_(getJson_(GMAIL_KEYS.seen, []), [id], LIMITS.GMAIL_SEEN_MAX);
       done[inflightKey_('gmail')] = null;
+      if (sent.uncertain) done['ring.tg.uncertain'] = pushBounded_(getJson_('ring.tg.uncertain', []), ['g:' + id], 20);
       commit_(done);
+      ledgerNote_([id]);
       if (sent.ok) result.notified++;
       else { result.skipped++; logError_('gmail notification rejected by Telegram; skipped', { status: sent.status }); }
       continue;
@@ -217,7 +233,7 @@ function gmailTick_(cfg) {
   }
   result.remaining = queue.length;
   if (hasTime_(60000)) {
-    var rec = gmailReconcile_(cfg);
+    var rec = gmailReconcileStep_(cfg);
     if (rec) { result.reconcile = rec; result.remaining = getJson_(GMAIL_KEYS.queue, []).length; }
   }
   return result;

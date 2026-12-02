@@ -23,9 +23,8 @@ var RECONCILE_KEYS = {
   driveActive: 'state.drive.reconcileActive',
   gmailDay: 'state.gmail.reconcileDay',
   gmailBaseline: 'state.gmail.baselineAt',
+  gmailRun: 'state.gmail.reconcile',
 };
-var GMAIL_RECONCILE_WINDOW_MS = 48 * 3600000;
-var GMAIL_RECONCILE_MAX = 150;
 
 /** Today's key when the daily reconciliation is due (time passed and not yet started today), else null. */
 function reconcileDueDay_(now, lastDay, cfg) {
@@ -138,52 +137,4 @@ function driveTokenReset_(state) {
   if (!state.rec || state.rec.reason !== 'token_reset') state.rec = newReconcile_(state.recDay || '', 'token_reset');
 }
 
-// ----------------------------------------------------------------------------- Gmail
-
-/**
- * Once a day, list INBOX mail of the last 48 hours (never before monitoring started) and queue any
- * message that was neither notified nor queued. Mirrors the n8n reconcile; guarded so it can never
- * re-notify: it does nothing when more than GMAIL_RECONCILE_MAX messages are in the window (the
- * "seen" ring of 400 ids then may no longer cover the window).
- */
-function gmailReconcile_(cfg) {
-  var p = props_();
-  var day = reconcileDueDay_(new Date(), p.getProperty(RECONCILE_KEYS.gmailDay), cfg);
-  if (!day) return null;
-  var baseline = Date.parse(p.getProperty(RECONCILE_KEYS.gmailBaseline) || '');
-  if (isNaN(baseline)) {
-    // Installed before this setting existed: start the window now, so older mail is never notified.
-    p.setProperty(RECONCILE_KEYS.gmailBaseline, new Date().toISOString());
-    p.setProperty(RECONCILE_KEYS.gmailDay, day);
-    return { skipped: 'no_baseline' };
-  }
-  var since = Math.max(baseline, Date.now() - GMAIL_RECONCILE_WINDOW_MS);
-  var q = gmailFallbackQuery_(since / 1000, cfg.gmail);
-  var ids = [];
-  var pageToken = null;
-  for (var i = 0; i < 3; i++) {
-    var args = { q: q, maxResults: 100, includeSpamTrash: !!(cfg.gmail.includeSpam || cfg.gmail.includeTrash) };
-    if (pageToken) args.pageToken = pageToken;
-    var page = withRetry_(function () { return Gmail.Users.Messages.list('me', args); }, 'gmail.messages.list');
-    (page.messages || []).forEach(function (m) { if (ids.indexOf(m.id) === -1) ids.push(m.id); });
-    pageToken = page.nextPageToken;
-    if (!pageToken || ids.length > GMAIL_RECONCILE_MAX) break;
-  }
-  var result = { listed: ids.length, queued: 0 };
-  if (ids.length > GMAIL_RECONCILE_MAX || pageToken) {
-    logWarn_('gmail reconciliation skipped: too many messages in the window', { listed: ids.length });
-    result.skipped = 'too_many';
-  } else {
-    var queue = getJson_(GMAIL_KEYS.queue, []);
-    var merged = mergeQueue_(queue, ids.reverse(), getJson_(GMAIL_KEYS.seen, []));
-    result.queued = merged.queue.length - queue.length;
-    var map = {};
-    map[GMAIL_KEYS.queue] = merged.queue;
-    map[RECONCILE_KEYS.gmailDay] = day;
-    commit_(map);
-    if (result.queued) logWarn_('gmail reconciliation queued missed messages', { count: result.queued });
-    return result;
-  }
-  p.setProperty(RECONCILE_KEYS.gmailDay, day);
-  return result;
-}
+// The Gmail part of the daily reconciliation lives in 12_gmail_ledger.gs.

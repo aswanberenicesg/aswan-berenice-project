@@ -190,6 +190,7 @@ function applyCooldown_(events, cool, minutes) {
 function driveDispatch_(state, cfg) {
   recoverInflight_('drive', DRIVE_KEYS.sent, LIMITS.DRIVE_SENT_MAX);
   if (!state.pending.length) return false;
+  if (deliveryPaused_()) return false; // Telegram backoff: events stay pending in the state file
   var sentRing = getJson_(DRIVE_KEYS.sent, []);
   var fresh = state.pending.filter(function (e) { return sentRing.indexOf(hashKey_(e.event_key)) === -1; });
   var before = state.pending.length;
@@ -240,6 +241,7 @@ function driveDispatch_(state, cfg) {
       throw telegramError_(res);
     }
     var done = res.ok ? driveStatsUpdate_([e], cfg) : {};
+    if (res.uncertain) done['ring.tg.uncertain'] = pushBounded_(getJson_('ring.tg.uncertain', []), ['d:' + driveRef_(e)], 20);
     done[DRIVE_KEYS.sent] = pushBounded_(getJson_(DRIVE_KEYS.sent, []), [h], LIMITS.DRIVE_SENT_MAX);
     done[inflightKey_('drive')] = null;
     commit_(done);
