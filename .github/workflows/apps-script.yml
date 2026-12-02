@@ -1,0 +1,33 @@
+name: Apps Script edition
+
+on:
+  push:
+    branches: [main]
+    paths: ['apps-script/**', 'scripts/secret-scan.js', '.github/workflows/apps-script.yml']
+  pull_request:
+    paths: ['apps-script/**', 'scripts/secret-scan.js', '.github/workflows/apps-script.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Apps Script tests (mocked Google, Telegram, Gemini, OpenAI)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: apps-script
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # full history for the secret scan
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Bundle is up to date (dist/ = what users paste into Apps Script)
+        run: npm run check
+      - name: Unit and simulation tests
+        run: npm test
+      - name: Secret scan (tracked files + full history of all refs)
+        working-directory: .
+        run: node scripts/secret-scan.js
