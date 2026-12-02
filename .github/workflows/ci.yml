@@ -35,6 +35,12 @@ jobs:
       - run: npm ci
       - run: npm run check:workflows
       - run: npm test
+      - name: No compiled Python artifacts tracked
+        run: |
+          if git ls-files | grep -E '(^|/)__pycache__/|\.py[cod]$'; then
+            echo "Compiled Python artifacts are tracked; remove them (they are in .gitignore)." >&2
+            exit 1
+          fi
       - name: Secret scan (tracked files + full history of all refs)
         env:
           SECRET_SCAN_LIST_REFS: '1'

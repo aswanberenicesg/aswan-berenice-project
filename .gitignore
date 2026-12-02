@@ -8,3 +8,7 @@ backups/
 *.tar.gz
 *.gpg
 .DS_Store
+# Python compiled artifacts (the project has no Python code; never commit these)
+__pycache__/
+*.py[cod]
+*$py.class

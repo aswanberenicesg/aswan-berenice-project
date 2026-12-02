@@ -12,7 +12,7 @@ Date: 2026-12-02 (updated for the Gemini/OpenAI provider change and the scanner 
 | Workflow checks | `npm run test:workflows` | The 8 generated n8n exports: structure, node types and versions, connections, credential references by id only, no secrets, error workflow wiring, bundled code compiles and runs, **only workflow 03 reaches an AI provider, one HTTP node per provider, each behind the AI gate and its provider check; disabled routes to neither; provider switch needs no workflow change**, **Drive scope (no folder filter, Shared Drives excluded)** | **43 / 43 passed** |
 | Database | `npm run test:db` | Migrations and stored functions against a real PostgreSQL 17, as the least-privilege `aswan_app` role, including AI default off, **migration 004 provider defaults** and 12-level nested folder paths | **16 / 16 passed** |
 | End-to-end | `npm run test:e2e` | Full Docker Compose stack: real PostgreSQL, migrations, bootstrap, real n8n 3.4.1 running all 8 published workflows. Google, **Gemini**, OpenAI and Telegram are replaced by `tests/e2e/mock-server.js`, which records every request it receives. | **23 / 23 passed** |
-| Secret scan | `npm run scan:secrets` | Every tracked file and every blob in the full Git history (all refs, including deleted files and binary `.pyc` files), plus commit messages, against 14 rules (Telegram tokens also inside `bot<token>` URLs) for Telegram, OpenAI, Google API keys (including Gemini `AIza…` keys), Google OAuth, private keys, GitHub, AWS, Slack, bcrypt, database URLs and this project's secret variables | **No secrets found** |
+| Secret scan | `npm run scan:secrets` | Every tracked file and every blob in the full Git history (all refs, including deleted files and binary `.pyc` files), plus commit messages, against 14 rules (Telegram tokens also inside `bot<token>` URLs) for Telegram, OpenAI, Google API keys (including Gemini `AIza…` keys), Google OAuth, private keys, GitHub, AWS, Slack, bcrypt, database URLs and this project's secret variables | **No secrets found.** Final verified CI scan: **8 commits across 3 refs** (run 46784433723, commit 953a86b) |
 
 `npm run check:workflows` confirms the committed workflow JSON matches `scripts/build-workflows.js`.
 
@@ -58,7 +58,8 @@ The earlier report said "2 commits" (the local clone when that text was written)
 
 * CI checks out with **`fetch-depth: 0`** (`.github/workflows/ci.yml`), and the scanner walks **`git rev-list --all`**, so every branch, tag and remote ref fetched is included.
 * CI run 46760989906 (commit d8d88e5): **3 refs** (`origin/claude/project-thread-yshfaa`, `origin/main`, `refs/pull/1/merge`), **6 commits** (5 on the branch plus GitHub's PR merge commit). No secrets found.
-* CI run 46783467984 (commit 5c7791a, the provider change): **3 refs** (same three), **7 commits** (6 on the branch plus the PR merge commit), 69 tracked files, 142 unique blobs. No secrets found. Each later push adds its commits, and every CI log prints the exact refs and count it scanned.
+* CI run 46783467984 (commit 5c7791a, the provider change): **3 refs** (same three), **7 commits** (6 on the branch plus the PR merge commit), 69 tracked files, 142 unique blobs. No secrets found.
+* CI run 46784433723 (commit 953a86b, report update): **3 refs** (same three), **8 commits** (7 on the branch plus the PR merge commit), 69 tracked files, 144 unique blobs. No secrets found. This is the final verified scan count. Every later push adds its own commits, and every CI log prints the exact refs and count it scanned.
 * A regression test builds a repository with a secret only on a side branch and another only behind a tag, and checks that a full run reports 3 refs, 3 commits and both findings.
 * Every rule in `RULES` has a regression test with 5 random samples each (Telegram, OpenAI, Google OAuth client secret, Google API key, Google access token, Google refresh token, Google client id, private key, GitHub, AWS, Slack, bcrypt, PostgreSQL URL, secret assignments) that checks detection, the reported line, and that the printed output is masked and contains no recognisable part of the secret. A guard test fails if a rule is added without a case.
 * Gemini: `GEMINI_API_KEY=` assignments are now a scanned variable, and Gemini keys (`AIza…`) are covered by the Google API key rule; both have tests. The fake e2e key `gemini-e2e-test-key` is an exact exception for `tests/e2e/run.sh` only.
@@ -75,7 +76,13 @@ The earlier report said "2 commits" (the local clone when that text was written)
 * **Activation checks** strengthened in e2e test 1 and test 8, and an 8-step activation verification added to [deployment.md](../docs/deployment.md#6-activation-verification).
 * **OAuth Testing vs Production** documented in [google-oauth.md](../docs/google-oauth.md#testing-vs-production).
 
-## 6. Problems found and fixed during testing
+## 6. Repository cleanup before merge
+
+* **Compiled Python files.** The original WIP scaffold on `main` tracked five `.pyc` files under `src/aswan_monitor/__pycache__/` (plus its `.py` sources). This branch deletes all of them, so merging PR #1 removes them from `main`. No `__pycache__/` directory or `.pyc`/`.pyo`/`.pyd` file is tracked on the branch (`git ls-files` check).
+* `.gitignore` now ignores `__pycache__/`, `*.py[cod]` and `*$py.class`, and CI fails if any such file is ever tracked again (step "No compiled Python artifacts tracked").
+* The files remain in the history of the first commit, as Git history was not rewritten. The secret scan reads those blobs too and found nothing in them.
+
+## 7. Problems found and fixed during testing
 
 * PostgreSQL 16 is not supported by n8n 3.4.1. Moved to PostgreSQL 17.
 * **Gemini quota errors were reported as rate limits** (found by e2e test 19). n8n 3.4.1's HTTP Request node v4.2 replaces the message of any 429 response with a generic hint and drops the body, so "quota used up" and "too many requests" looked the same. The two AI nodes now use v4.5, which also returns the HTTP status and the parsed error body, and the classifier reads those. The real n8n error shapes, captured from n8n 3.4.1, are now unit-test fixtures. The classifier also no longer reads the stack trace, whose line numbers (for example `:433:10`) could be mistaken for a status code. The other HTTP nodes are unchanged.
@@ -87,7 +94,7 @@ The earlier report said "2 commits" (the local clone when that text was written)
 * Telegram commands with digits in the id (`/g_18c…`) were not recognised. Fixed in the router.
 * Revoked-scope responses from Google were classified as "unknown". They now produce the Google re-authorisation alert.
 
-## 7. Not tested
+## 8. Not tested
 
 These need real accounts, a real server or more time, and **have not been verified**:
 
