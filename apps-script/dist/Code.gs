@@ -344,9 +344,11 @@ function toDate_(value) {
 /** Wall-clock parts {year, month, day, hour, minute, weekday(1=Mon..7=Sun)} in tz. */
 function zonedParts_(value, tz) {
   var d = toDate_(value) || new Date();
-  var s = Utilities.formatDate(d, tz || 'Africa/Cairo', 'yyyy|M|d|H|m|u');
-  var p = s.split('|').map(Number);
-  return { year: p[0], month: p[1], day: p[2], hour: p[3], minute: p[4], weekday: p[5] };
+  // 'EEE' (English short day name) is used rather than 'u' for the broadest SimpleDateFormat support.
+  var s = Utilities.formatDate(d, tz || 'Africa/Cairo', 'yyyy|M|d|H|m|EEE');
+  var p = s.split('|');
+  var wd = { Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6, Sun: 7 }[p[5]] || 1;
+  return { year: Number(p[0]), month: Number(p[1]), day: Number(p[2]), hour: Number(p[3]), minute: Number(p[4]), weekday: wd };
 }
 
 /** 'YYYY-MM-DD' of the date in tz. */

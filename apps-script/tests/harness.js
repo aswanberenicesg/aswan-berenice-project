@@ -40,7 +40,7 @@ const JAVA_TZ_FALLBACK = (tz) => {
   try { new Intl.DateTimeFormat('en', { timeZone: tz }); return tz; } catch (e) { return 'UTC'; }
 };
 
-/** Minimal SimpleDateFormat: y, M, d, H, m, s, u and quoted literals. */
+/** Minimal SimpleDateFormat: y, M, d, H, m, s, u, EEE (English short day) and quoted literals. */
 function formatDate(date, tz, pattern) {
   const zone = JAVA_TZ_FALLBACK(tz);
   const parts = new Intl.DateTimeFormat('en-GB', {
@@ -49,7 +49,7 @@ function formatDate(date, tz, pattern) {
   }).formatToParts(date);
   const get = (t) => parts.find((p) => p.type === t).value;
   const wd = { Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6, Sun: 7 }[get('weekday')];
-  const v = { y: Number(get('year')), M: Number(get('month')), d: Number(get('day')), H: Number(get('hour')), m: Number(get('minute')), s: Number(get('second')), u: wd };
+  const v = { y: Number(get('year')), M: Number(get('month')), d: Number(get('day')), H: Number(get('hour')), m: Number(get('minute')), s: Number(get('second')), u: wd, E: get('weekday') };
   let out = '';
   for (let i = 0; i < pattern.length;) {
     const ch = pattern[i];
@@ -62,7 +62,7 @@ function formatDate(date, tz, pattern) {
     if (v[ch] !== undefined) {
       let n = 0;
       while (pattern[i + n] === ch) n++;
-      out += String(v[ch]).padStart(n, '0');
+      out += ch === 'E' ? v.E : String(v[ch]).padStart(n, '0');
       i += n;
       continue;
     }
