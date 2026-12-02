@@ -1,0 +1,184 @@
+# Aswan Berenice Project - production stack.
+#   docker compose up -d
+# Services: postgres (data) -> migrate (one-shot schema + config) -> n8n-bootstrap (one-shot
+# credentials + workflow import) -> n8n (automation engine) <- caddy (HTTPS, admin protection).
+# All long-running services restart automatically (including after a VPS reboot, as long as the
+# Docker service is enabled: `systemctl enable docker`).
+
+name: aswan-berenice
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-n8n-env: &n8n-env
+  DB_TYPE: postgresdb
+  DB_POSTGRESDB_HOST: postgres
+  DB_POSTGRESDB_PORT: "5432"
+  DB_POSTGRESDB_DATABASE: n8n
+  DB_POSTGRESDB_USER: n8n
+  DB_POSTGRESDB_PASSWORD: ${N8N_DB_PASSWORD:?set N8N_DB_PASSWORD in .env}
+  N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?set N8N_ENCRYPTION_KEY in .env}
+  GENERIC_TIMEZONE: ${ASWAN_TIMEZONE:-Africa/Cairo}
+  TZ: ${ASWAN_TIMEZONE:-Africa/Cairo}
+  N8N_HOST: ${N8N_DOMAIN:?set N8N_DOMAIN in .env}
+  N8N_PROTOCOL: ${N8N_PROTOCOL:-https}
+  N8N_PORT: "5678"
+  N8N_LISTEN_ADDRESS: 0.0.0.0
+  N8N_WEBHOOK_URL: ${N8N_PROTOCOL:-https}://${N8N_DOMAIN}/
+  N8N_EDITOR_BASE_URL: ${N8N_PROTOCOL:-https}://${N8N_DOMAIN}/
+  N8N_PROXY_HOPS: "1"
+  N8N_SECURE_COOKIE: ${N8N_SECURE_COOKIE:-true}
+  N8N_DIAGNOSTICS_ENABLED: "false"
+  N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
+  N8N_TEMPLATES_ENABLED: "false"
+  N8N_PERSONALIZATION_ENABLED: "false"
+  N8N_PUBLIC_API_DISABLED: "true"
+  N8N_BLOCK_ENV_ACCESS_IN_NODE: "true"
+  N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS: "true"
+  EXECUTIONS_DATA_PRUNE: "true"
+  EXECUTIONS_DATA_MAX_AGE: "168"
+  EXECUTIONS_DATA_PRUNE_MAX_COUNT: "20000"
+  N8N_LOG_LEVEL: ${N8N_LOG_LEVEL:-info}
+
+services:
+  postgres:
+    image: postgres:17.12-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-aswan_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: postgres
+      N8N_DB_PASSWORD: ${N8N_DB_PASSWORD}
+      ASWAN_DB_PASSWORD: ${ASWAN_DB_PASSWORD:?set ASWAN_DB_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./database/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d aswan"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    networks: [backend]
+    logging: *logging
+
+  migrate:
+    image: postgres:17.12-alpine
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: ${POSTGRES_USER:-aswan_admin}
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: aswan
+      MIGRATIONS_DIR: /migrations
+      TELEGRAM_OWNER_ID: ${TELEGRAM_OWNER_ID:-}
+      ASWAN_TIMEZONE: ${ASWAN_TIMEZONE:-Africa/Cairo}
+      AI_ENABLED: ${AI_ENABLED:-false}
+      AI_PROVIDER: ${AI_PROVIDER:-gemini}
+      GEMINI_MODEL: ${GEMINI_MODEL:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-}
+      # Only "true" or empty: tells migrate whether a key exists without passing the key itself.
+      GEMINI_API_KEY_CONFIGURED: ${GEMINI_API_KEY:+true}
+      OPENAI_API_KEY_CONFIGURED: ${OPENAI_API_KEY:+true}
+      GMAIL_START_FROM: ${GMAIL_START_FROM:-}
+      DAILY_SUMMARY_HOUR: ${DAILY_SUMMARY_HOUR:-}
+      DAILY_SUMMARY_MINUTE: ${DAILY_SUMMARY_MINUTE:-}
+      ASWAN_TEST_API_OVERRIDE: ${ASWAN_TEST_API_OVERRIDE:-}
+    volumes:
+      - ./database/migrations:/migrations:ro
+      - ./scripts/migrate.sh:/usr/local/bin/aswan-migrate.sh:ro
+    entrypoint: ["sh", "/usr/local/bin/aswan-migrate.sh"]
+    networks: [backend]
+    logging: *logging
+
+  n8n-bootstrap:
+    image: n8nio/n8n:3.4.1
+    restart: "no"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: *n8n-env
+      ASWAN_DB_PASSWORD: ${ASWAN_DB_PASSWORD}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_API_BASE: ${TELEGRAM_API_BASE:-https://api.telegram.org}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GOOGLE_OAUTH_CLIENT_ID: ${GOOGLE_OAUTH_CLIENT_ID:-}
+      GOOGLE_OAUTH_CLIENT_SECRET: ${GOOGLE_OAUTH_CLIENT_SECRET:-}
+      GOOGLE_CREDENTIAL_RESET: ${GOOGLE_CREDENTIAL_RESET:-false}
+      ASWAN_WORKFLOW_IMPORT: ${ASWAN_WORKFLOW_IMPORT:-on-change}
+      ASWAN_E2E_GOOGLE_TOKEN: ${ASWAN_E2E_GOOGLE_TOKEN:-}
+      # The CLI import runs before n8n's first start, when n8n 3.x has not yet seeded its key-rotation
+      # keyring; use the instance key (N8N_ENCRYPTION_KEY) directly. n8n itself keeps the default.
+      N8N_ENV_FEAT_ENCRYPTION_KEY_ROTATION: "false"
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n/workflows:/aswan/workflows:ro
+      - ./scripts/n8n-bootstrap.sh:/aswan/n8n-bootstrap.sh:ro
+      - ./scripts/lib/make-credentials.js:/aswan/make-credentials.js:ro
+    entrypoint: ["sh", "/aswan/n8n-bootstrap.sh"]
+    networks: [backend]
+    logging: *logging
+
+  n8n:
+    image: n8nio/n8n:3.4.1
+    restart: unless-stopped
+    depends_on:
+      n8n-bootstrap:
+        condition: service_completed_successfully
+    environment:
+      <<: *n8n-env
+    volumes:
+      - n8n_data:/home/node/.n8n
+    ports:
+      - "127.0.0.1:${N8N_LOCAL_PORT:-5678}:5678"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5678/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 40s
+    networks: [backend, frontend]
+    logging: *logging
+
+  caddy:
+    image: caddy:2.10.2-alpine
+    restart: unless-stopped
+    profiles: ["https"]
+    depends_on:
+      n8n:
+        condition: service_healthy
+    environment:
+      N8N_DOMAIN: ${N8N_DOMAIN}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in .env}
+      ADMIN_BASIC_AUTH_USER: ${ADMIN_BASIC_AUTH_USER:?set ADMIN_BASIC_AUTH_USER in .env}
+      ADMIN_BASIC_AUTH_HASH: ${ADMIN_BASIC_AUTH_HASH:?set ADMIN_BASIC_AUTH_HASH in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [frontend]
+    logging: *logging
+
+networks:
+  backend:
+    internal: false
+  frontend: {}
+
+volumes:
+  postgres_data:
+  n8n_data:
+  caddy_data:
+  caddy_config:

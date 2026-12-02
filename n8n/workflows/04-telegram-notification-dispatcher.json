@@ -1,0 +1,351 @@
+{
+  "id": "AswanWF04Dispat0",
+  "name": "04 - Telegram Notification Dispatcher",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 04 - Telegram Notification Dispatcher\nSingle exit point for all notifications. Input items: { dedupe_key, event_type, event_ref, text, details_callback }.\nEach dedupe_key is recorded in notification_deliveries before sending: a key already sent is never sent again.\nMessages go only to the configured owner chat. Failures are stored and retried by 06 with backoff.",
+        "width": 620,
+        "height": 200,
+        "color": 7
+      },
+      "id": "720447f2-05b0-46cd-ab2e-df28797a3465",
+      "name": "About",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -400
+      ]
+    },
+    {
+      "parameters": {
+        "inputSource": "passthrough"
+      },
+      "id": "d9fd791a-7b81-4f93-a62f-5dafcf25a4f7",
+      "name": "When called",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        240,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all().map((i) => ({\n  dedupe_key: i.json.dedupe_key, event_type: i.json.event_type || 'system', event_ref: i.json.event_ref || null,\n  text: i.json.text, details_callback: i.json.details_callback || '',\n})).filter((x) => x.dedupe_key && x.text);\nreturn [{ json: { items } }];\n"
+      },
+      "id": "cf5920f4-b3b4-47b4-adc1-b29ff7898b9f",
+      "name": "Pack items",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT aswan.delivery_begin($1::jsonb) AS r;",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify($json) }}"
+        }
+      },
+      "id": "0013281f-b248-448b-a077-af087b7e2b6d",
+      "name": "Begin deliveries",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        720,
+        0
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "AswanCredPg00001",
+          "name": "Aswan Postgres"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "return ($input.first().json.r || []).filter((d) => d.should_send).map((d) => ({ json: d }));\n"
+      },
+      "id": "68b7dfd0-1d94-478f-ae0d-7e99340a9e0a",
+      "name": "Select messages to send",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "1b55773f-9cb1-40de-ac5c-3abbb600313f",
+              "leftValue": "={{ !!$json.details_callback }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a811df0e-ebb4-4e18-a0dc-d84b58109459",
+      "name": "Has details button?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1200,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "={{ $json.chat_id }}",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "disable_web_page_preview": true
+        },
+        "replyMarkup": "inlineKeyboard",
+        "inlineKeyboard": {
+          "rows": [
+            {
+              "row": {
+                "buttons": [
+                  {
+                    "text": "ℹ️ التفاصيل",
+                    "additionalFields": {
+                      "callback_data": "={{ $json.details_callback }}"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "id": "8fc566b1-6426-4577-a7f7-2b96a86cdf30",
+      "name": "Send with details button",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1440,
+        0
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "AswanCredTgram01",
+          "name": "Aswan Telegram Bot"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "={{ $json.chat_id }}",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "disable_web_page_preview": true
+        }
+      },
+      "id": "8538fc36-241c-4deb-a278-07ddf6cf20d6",
+      "name": "Send message",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1680,
+        200
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "AswanCredTgram01",
+          "name": "Aswan Telegram Bot"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "jsCode": "// ---- bundled from src/ by scripts/build-workflows.js (do not edit here; edit src/ and rebuild)\nconst __defs = {};\nconst __cache = {};\nfunction __aswan(id) {\n  if (__cache[id]) return __cache[id].exports;\n  const module = { exports: {} };\n  __cache[id] = module;\n  __defs[id](module, module.exports);\n  return module.exports;\n}\n__defs[\"common/text\"] = function (module, exports) {\n/**\n * Text helpers shared by all modules. Pure JavaScript with no Node built-ins so the\n * same code runs inside n8n Code nodes (task runner sandbox) and in unit tests.\n */\n\nconst NAMED_ENTITIES = {\n  amp: '&', lt: '<', gt: '>', quot: '\"', apos: \"'\", nbsp: ' ', zwnj: '‌', zwj: '‍',\n  lrm: '‎', rlm: '‏', copy: '©', reg: '®', hellip: '…', mdash: '—', ndash: '–',\n  laquo: '«', raquo: '»', rsquo: '’', lsquo: '‘', rdquo: '”', ldquo: '“', bull: '•',\n  middot: '·', trade: '™', euro: '€', pound: '£', yen: '¥', times: '×', divide: '÷',\n};\n\nfunction decodeEntities(str) {\n  return String(str).replace(/&(#x[0-9a-f]+|#\\d+|[a-z][a-z0-9]*);/gi, (m, ent) => {\n    if (ent[0] === '#') {\n      const code = ent[1] === 'x' || ent[1] === 'X' ? parseInt(ent.slice(2), 16) : parseInt(ent.slice(1), 10);\n      if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) return m;\n      try { return String.fromCodePoint(code); } catch (e) { return m; }\n    }\n    const v = NAMED_ENTITIES[ent.toLowerCase()];\n    return v === undefined ? m : v;\n  });\n}\n\n/** Escape text for Telegram HTML parse mode (only &, <, > need escaping; quotes in attributes). */\nfunction escapeHtml(str) {\n  return String(str == null ? '' : str)\n    .replace(/&/g, '&amp;')\n    .replace(/</g, '&lt;')\n    .replace(/>/g, '&gt;')\n    .replace(/\"/g, '&quot;');\n}\n\nfunction normalizeWhitespace(str) {\n  return String(str == null ? '' : str)\n    .replace(/\\r\\n?/g, '\\n')\n    .replace(/[\\t\\f\\v ]+/g, ' ')\n    .replace(/[ ]+\\n/g, '\\n')\n    .replace(/\\n[ ]+/g, '\\n')\n    .replace(/[ ]{2,}/g, ' ')\n    .replace(/\\n{3,}/g, '\\n\\n')\n    .trim();\n}\n\n/** Convert an HTML email body into readable plain text. Never executes anything. */\nfunction htmlToText(html) {\n  let s = String(html == null ? '' : html);\n  s = s.replace(/<!--[\\s\\S]*?-->/g, ' ');\n  s = s.replace(/<(script|style|head|title|noscript|template)\\b[\\s\\S]*?<\\/\\1\\s*>/gi, ' ');\n  s = s.replace(/<br\\s*\\/?>/gi, '\\n');\n  s = s.replace(/<li\\b[^>]*>/gi, '\\n• ');\n  s = s.replace(/<\\/(p|div|tr|li|h[1-6]|table|blockquote|section|article|header|footer|ul|ol)\\s*>/gi, '\\n');\n  s = s.replace(/<(p|div|tr|h[1-6]|table|blockquote|hr)\\b[^>]*>/gi, '\\n');\n  s = s.replace(/<\\/t[dh]\\s*>/gi, ' ');\n  s = s.replace(/<[^>]+>/g, '');\n  s = decodeEntities(s);\n  return normalizeWhitespace(s);\n}\n\n/** Truncate by Unicode code points (safe for Arabic and emoji). */\nfunction truncate(str, max, suffix) {\n  const sfx = suffix === undefined ? '…' : suffix;\n  const chars = Array.from(String(str == null ? '' : str));\n  if (chars.length <= max) return chars.join('');\n  return chars.slice(0, Math.max(0, max - Array.from(sfx).length)).join('').trimEnd() + sfx;\n}\n\nconst B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';\nconst B64_LOOKUP = (() => {\n  const t = new Int16Array(256).fill(-1);\n  for (let i = 0; i < B64.length; i++) t[B64.charCodeAt(i)] = i;\n  t['-'.charCodeAt(0)] = 62;\n  t['_'.charCodeAt(0)] = 63;\n  return t;\n})();\n\n/** Decode standard or URL-safe base64 into a Uint8Array (pure JS). */\nfunction base64ToBytes(data) {\n  const clean = String(data || '').replace(/[^A-Za-z0-9+/\\-_]/g, '');\n  const out = new Uint8Array(Math.floor((clean.length * 3) / 4));\n  let buf = 0;\n  let bits = 0;\n  let n = 0;\n  for (let i = 0; i < clean.length; i++) {\n    const v = B64_LOOKUP[clean.charCodeAt(i)];\n    if (v < 0) continue;\n    buf = (buf << 6) | v;\n    bits += 6;\n    if (bits >= 8) {\n      bits -= 8;\n      out[n++] = (buf >> bits) & 0xff;\n    }\n  }\n  return out.subarray(0, n);\n}\n\nconst CHARSET_ALIASES = {\n  'utf8': 'utf-8', 'us-ascii': 'utf-8', 'ascii': 'utf-8', 'cp1256': 'windows-1256',\n  'arabic': 'iso-8859-6', 'latin1': 'iso-8859-1', 'cp1252': 'windows-1252',\n};\n\nfunction bytesToString(bytes, charset) {\n  let cs = String(charset || 'utf-8').trim().toLowerCase().replace(/^[\"']|[\"']$/g, '');\n  cs = CHARSET_ALIASES[cs] || cs;\n  try {\n    return new TextDecoder(cs, { fatal: false }).decode(bytes);\n  } catch (e) {\n    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);\n  }\n}\n\nfunction decodeQuotedPrintableWord(str) {\n  const bytes = [];\n  const s = str.replace(/_/g, ' ');\n  for (let i = 0; i < s.length; i++) {\n    if (s[i] === '=' && /^[0-9a-f]{2}$/i.test(s.substr(i + 1, 2))) {\n      bytes.push(parseInt(s.substr(i + 1, 2), 16));\n      i += 2;\n    } else {\n      bytes.push(s.charCodeAt(i) & 0xff);\n    }\n  }\n  return new Uint8Array(bytes);\n}\n\n/** Decode RFC 2047 encoded words (=?utf-8?B?...?=) that may appear in headers. */\nfunction decodeMimeWords(str) {\n  if (!str || str.indexOf('=?') === -1) return str || '';\n  return String(str)\n    .replace(/\\?=\\s+=\\?/g, '?==?')\n    .replace(/=\\?([^?]+)\\?([bqBQ])\\?([^?]*)\\?=/g, (m, cs, enc, text) => {\n      const bytes = enc.toUpperCase() === 'B' ? base64ToBytes(text) : decodeQuotedPrintableWord(text);\n      return bytesToString(bytes, cs.split('*')[0]);\n    });\n}\n\n/** Rough language detection: 'ar' when Arabic letters dominate, else 'en'. */\nfunction detectLanguage(str) {\n  const s = String(str || '');\n  const arabic = (s.match(/[؀-ۿݐ-ݿࢠ-ࣿ]/g) || []).length;\n  const latin = (s.match(/[A-Za-z]/g) || []).length;\n  if (arabic === 0 && latin === 0) return 'unknown';\n  return arabic >= latin ? 'ar' : 'en';\n}\n\nmodule.exports = {\n  decodeEntities,\n  escapeHtml,\n  normalizeWhitespace,\n  htmlToText,\n  truncate,\n  base64ToBytes,\n  bytesToString,\n  decodeMimeWords,\n  detectLanguage,\n};\n\n};\n__defs[\"common/errors\"] = function (module, exports) {\n/** Error normalization and plain-Arabic explanations for owner alerts. */\n\nconst text = __aswan(\"common/text\");\n\nconst RULES = [\n  { re: /invalid_grant|token has been expired or revoked|unauthenticated|invalid authentication credentials|googleapis[^]*\\b401\\b|google[^]*\\b(401|unauthorized)\\b/i, service: 'google',\n    severity: 'critical', ar: 'انتهت صلاحية تفويض Google أو تم إلغاؤه. افتح n8n وأعد ربط بيانات اعتماد Google (Sign in with Google).' },\n  { re: /insufficient authentication scopes|ACCESS_TOKEN_SCOPE_INSUFFICIENT|insufficientPermissions/i, service: 'google',\n    severity: 'critical', ar: 'صلاحيات تفويض Google غير كافية (ربما أُلغي الوصول إلى Gmail أو Drive). أعد ربط بيانات اعتماد Google في n8n ووافق على جميع الصلاحيات.' },\n  { re: /insufficient_quota|billing/i, service: 'openai', severity: 'warning',\n    ar: 'رصيد OpenAI غير كافٍ. سيتم إرسال الإشعارات بدون ملخص ذكي حتى يتم شحن الرصيد.' },\n  { re: /openai.*(401|invalid_api_key)|incorrect api key/i, service: 'openai', severity: 'warning',\n    ar: 'مفتاح OpenAI غير صالح. سيتم إرسال الإشعارات بدون ملخص ذكي.' },\n  { re: /bot was blocked|chat not found|bot can't initiate|forbidden: bot/i, service: 'telegram', severity: 'critical',\n    ar: 'تعذر الإرسال إلى Telegram: تأكد من أنك بدأت محادثة مع البوت (/start) ومن صحة معرّف المالك.' },\n  { re: /telegram.*(401|unauthorized)|not found.*bot/i, service: 'telegram', severity: 'critical',\n    ar: 'رمز بوت Telegram غير صالح. حدّث بيانات اعتماد Telegram في n8n.' },\n  { re: /429|rate ?limit|quota exceeded|too many requests/i, service: 'api', severity: 'warning',\n    ar: 'تم تجاوز حد الطلبات المسموح به مؤقتًا. سيعيد النظام المحاولة تلقائيًا.' },\n  { re: /password authentication failed|database|relation .* does not exist|ECONNREFUSED.*5432|postgres/i, service: 'database',\n    severity: 'critical', ar: 'مشكلة في الاتصال بقاعدة البيانات. تحقق من تشغيل حاوية PostgreSQL.' },\n  { re: /ETIMEDOUT|ECONNRESET|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|socket hang up|network|timeout/i, service: 'network',\n    severity: 'warning', ar: 'انقطاع مؤقت في الشبكة. سيعيد النظام المحاولة تلقائيًا ولن تُفقد الأحداث.' },\n  { re: /history_expired|historyId|404/i, service: 'gmail', severity: 'warning',\n    ar: 'نقطة متابعة Gmail قديمة جدًا. يجري النظام استرجاعًا تلقائيًا للرسائل الفائتة.' },\n  { re: /pageToken|invalid page token|410/i, service: 'drive', severity: 'warning',\n    ar: 'رمز متابعة Google Drive غير صالح. يجري النظام مزامنة استرداد تلقائية.' },\n  { re: /5\\d\\d|backend error|internal error|service unavailable/i, service: 'api', severity: 'warning',\n    ar: 'خطأ مؤقت من الخدمة الخارجية. سيعيد النظام المحاولة تلقائيًا.' },\n];\n\nfunction explain(message) {\n  const m = String(message || '');\n  for (const r of RULES) {\n    if (r.re.test(m)) return { service: r.service, severity: r.severity, arabic: r.ar };\n  }\n  return { service: 'workflow', severity: 'error', arabic: 'حدث خطأ غير متوقع أثناء تنفيذ سير العمل. سيتم تسجيله وإعادة المحاولة عند الإمكان.' };\n}\n\n/** Remove anything that looks like a secret before storing or sending an error. */\nfunction redact(str) {\n  return String(str || '')\n    .replace(/bot\\d+:[A-Za-z0-9_-]{20,}/g, 'bot<redacted>')\n    .replace(/\\b\\d{6,}:[A-Za-z0-9_-]{30,}\\b/g, '<redacted-token>')\n    .replace(/sk-[A-Za-z0-9_-]{16,}/g, 'sk-<redacted>')\n    .replace(/(Bearer\\s+)[A-Za-z0-9._~+/=-]{10,}/gi, '$1<redacted>')\n    .replace(/(access_token|refresh_token|client_secret|password|api_key)([\"'=:\\s]+)[^\"'&\\s,}]+/gi, '$1$2<redacted>')\n    .replace(/ya29\\.[A-Za-z0-9._-]+/g, 'ya29.<redacted>');\n}\n\n/** Normalize the payload of n8n's Error Trigger node. */\nfunction fromErrorTrigger(payload) {\n  const p = payload || {};\n  const exec = p.execution || {};\n  const err = exec.error || p.trigger && p.trigger.error || {};\n  const wf = p.workflow || {};\n  const message = redact(err.message || err.description || 'Unknown error');\n  const node = exec.lastNodeExecuted || (err.node && err.node.name) || null;\n  const ex = explain(`${message} ${err.description || ''} ${err.httpCode || ''}`);\n  return {\n    workflow_id: wf.id || null,\n    workflow_name: wf.name || 'غير معروف',\n    node_name: node,\n    execution_id: exec.id != null ? String(exec.id) : null,\n    execution_url: exec.url || null,\n    message: text.truncate(message, 1000),\n    service: ex.service,\n    severity: ex.severity,\n    arabic: ex.arabic,\n    fingerprint: `${wf.id || 'wf'}:${node || 'node'}:${ex.service}`,\n  };\n}\n\nmodule.exports = { explain, redact, fromErrorTrigger };\n\n};\n// ---- end of bundle\n\nconst errors = __aswan('common/errors');\nconst results = $input.all().map((it, i) => {\n  const src = $('Select messages to send').itemMatching(i).json;\n  const j = it.json || {};\n  const res = j.result || j;\n  if (j.error || !res.message_id) {\n    return { id: src.id, ok: false, error: errors.redact(JSON.stringify(j.error || j)).slice(0, 1000) };\n  }\n  return { id: src.id, ok: true, telegram_message_id: res.message_id };\n});\nreturn [{ json: { results } }];\n"
+      },
+      "id": "8053bc84-e4e6-4533-ac23-cfd15b153ab6",
+      "name": "Collect send results",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1920,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT aswan.delivery_finish($1::jsonb) AS r;",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify($json) }}"
+        }
+      },
+      "id": "3f4367a3-a6cc-492a-a449-dc1e102b8aff",
+      "name": "Finish deliveries",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2160,
+        0
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "AswanCredPg00001",
+          "name": "Aswan Postgres"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    }
+  ],
+  "connections": {
+    "When called": {
+      "main": [
+        [
+          {
+            "node": "Pack items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pack items": {
+      "main": [
+        [
+          {
+            "node": "Begin deliveries",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Begin deliveries": {
+      "main": [
+        [
+          {
+            "node": "Select messages to send",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Select messages to send": {
+      "main": [
+        [
+          {
+            "node": "Has details button?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has details button?": {
+      "main": [
+        [
+          {
+            "node": "Send with details button",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send with details button": {
+      "main": [
+        [
+          {
+            "node": "Collect send results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send message": {
+      "main": [
+        [
+          {
+            "node": "Collect send results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Collect send results": {
+      "main": [
+        [
+          {
+            "node": "Finish deliveries",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Africa/Cairo",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "errorWorkflow": "AswanWF06ErrRec0"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "tags": []
+}

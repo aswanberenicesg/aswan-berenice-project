@@ -1,0 +1,937 @@
+{
+  "id": "AswanWF01GmailMn",
+  "name": "01 - Gmail Monitoring",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 01 - Gmail Monitoring\nEvery minute: reads the Gmail History API from the stored historyId, queues new message ids in PostgreSQL\n(duplicates ignored, cursor advanced in the same transaction), then processes queued messages:\nfetch → parse → AI summary (03) → Telegram (04) → mark notified.\nFailures stay queued with exponential backoff; crashed runs are re-claimed after the lease expires.\nExpired historyId (HTTP 404) triggers recovery in 08.",
+        "width": 620,
+        "height": 220,
+        "color": 7
+      },
+      "id": "f44990f8-e537-4e55-ab51-960f65f4dffa",
+      "name": "About",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -400
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 1
+            }
+          ]
+        }
+      },
+      "id": "20219d4a-f499-48a5-adee-d3522dc41ae7",
+      "name": "Every minute",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        240,
+        0
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "d81938c0-8cfb-4e7a-abfa-297691b657bb",
+      "name": "Run now",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT aswan.run_context($1) AS ctx;",
+        "options": {
+          "queryReplacement": "gmail_history_id"
+        }
+      },
+      "id": "9211929a-5b94-4543-aba9-8c2aeefd0f61",
+      "name": "Load context",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        720,
+        0
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "AswanCredPg00001",
+          "name": "Aswan Postgres"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "d4e942e5-61a9-47ee-a6ee-50c540640039",
+              "leftValue": "={{ !!$json.ctx.cursor }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "c6a9f1d1-6e09-44a1-a6c3-bcc110b15efc",
+      "name": "Initialized?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        960,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{ json: { mode: 'init_gmail' } }];\n"
+      },
+      "id": "71c1b0c6-e1ec-4c34-aa13-6f7041f5a867",
+      "name": "Request initial sync",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "AswanWF08InitSy0"
+        },
+        "mode": "once",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "id": "2d1b2993-06bf-4f4c-a4a2-84ce33470f09",
+      "name": "Run initial sync (08)",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        1440,
+        400
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $('Load context').first().json.ctx.cfg.api.gmail_base }}/gmail/v1/users/me/history",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "startHistoryId",
+              "value": "={{ $('Load context').first().json.ctx.cursor }}"
+            },
+            {
+              "name": "historyTypes",
+              "value": "messageAdded"
+            },
+            {
+              "name": "maxResults",
+              "value": "500"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000,
+          "pagination": {
+            "pagination": {
+              "paginationMode": "updateAParameterInEachRequest",
+              "parameters": {
+                "parameters": [
+                  {
+                    "type": "qs",
+                    "name": "pageToken",
+                    "value": "={{ $response.body.nextPageToken }}"
+                  }
+                ]
+              },
+              "paginationCompleteWhen": "other",
+              "completeExpression": "={{ !$response.body.nextPageToken }}",
+              "limitPagesFetched": true,
+              "maxRequests": 40,
+              "requestInterval": 100
+            }
+          }
+        }
+      },
+      "id": "8b989a18-1c3d-42f4-a431-b8792b1eebe3",
+      "name": "Fetch Gmail history",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1680,
+        0
+      ],
+      "credentials": {
+        "googleOAuth2Api": {
+          "id": "AswanCredGoogle1",
+          "name": "Aswan Google OAuth2"
+        }
+      },
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "jsCode": "// ---- bundled from src/ by scripts/build-workflows.js (do not edit here; edit src/ and rebuild)\nconst __defs = {};\nconst __cache = {};\nfunction __aswan(id) {\n  if (__cache[id]) return __cache[id].exports;\n  const module = { exports: {} };\n  __cache[id] = module;\n  __defs[id](module, module.exports);\n  return module.exports;\n}\n__defs[\"gmail/history\"] = function (module, exports) {\n/** Helpers for the Gmail History API and messages.list based backfill/reconciliation. */\n\nfunction bigger(a, b) {\n  if (a === null || a === undefined) return b;\n  if (b === null || b === undefined) return a;\n  try { return BigInt(a) >= BigInt(b) ? String(a) : String(b); } catch (e) { return String(a); }\n}\n\n/**\n * Collect message ids added since the cursor across all pages of users.history.list.\n * Returns ids in arrival order (deduplicated) and the newest mailbox historyId.\n */\nfunction extractAddedMessages(pages) {\n  const seen = new Set();\n  const ids = [];\n  let historyId = null;\n  for (const page of pages || []) {\n    if (!page) continue;\n    historyId = bigger(historyId, page.historyId);\n    for (const h of page.history || []) {\n      for (const added of h.messagesAdded || []) {\n        const m = added && added.message;\n        if (!m || !m.id || seen.has(m.id)) continue;\n        const labels = m.labelIds || [];\n        // Skip drafts and owner-sent mail early; final filtering happens after fetch.\n        if (labels.includes('DRAFT')) continue;\n        if (labels.includes('SENT') && !labels.includes('INBOX')) continue;\n        seen.add(m.id);\n        ids.push(m.id);\n      }\n    }\n  }\n  return { messageIds: ids, historyId };\n}\n\n/** Collect ids from paginated users.messages.list responses. */\nfunction extractListedMessages(pages) {\n  const seen = new Set();\n  const ids = [];\n  for (const page of pages || []) {\n    for (const m of (page && page.messages) || []) {\n      if (m && m.id && !seen.has(m.id)) {\n        seen.add(m.id);\n        ids.push(m.id);\n      }\n    }\n  }\n  // messages.list returns newest first; notify oldest first.\n  return ids.reverse();\n}\n\n/** Gmail search query for messages received after `sinceEpochSeconds`. */\nfunction buildListQuery(sinceEpochSeconds, cfg) {\n  const parts = [`after:${Math.floor(Number(sinceEpochSeconds))}`, '-in:sent', '-in:drafts', '-in:chats'];\n  if (cfg && cfg.include_spam) parts.push('in:anywhere');\n  return parts.join(' ');\n}\n\n/** Classify a Gmail API error response for the history call. */\nfunction classifyHistoryError(statusCode, body) {\n  const code = Number(statusCode);\n  const reason = JSON.stringify(body || {}).toLowerCase();\n  if (code === 404) return 'history_expired';\n  if (code === 401 || reason.includes('invalid_grant') || reason.includes('unauthenticated')\n    || reason.includes('insufficient authentication scopes') || reason.includes('access_token_scope_insufficient')) return 'auth';\n  if (code === 429 || reason.includes('ratelimitexceeded') || reason.includes('userratelimitexceeded')) return 'rate_limit';\n  if (code === 403) return 'forbidden';\n  if (code >= 500) return 'server';\n  return 'unknown';\n}\n\nmodule.exports = { extractAddedMessages, extractListedMessages, buildListQuery, classifyHistoryError, bigger };\n\n};\n// ---- end of bundle\n\nconst history = __aswan('gmail/history');\nconst pages = $input.all().map((i) => i.json);\nconst r = history.extractAddedMessages(pages);\nconst ctx = $('Load context').first().json.ctx;\nreturn [{ json: { ids: r.messageIds, history_id: r.historyId || ctx.cursor, source: 'history' } }];\n"
+      },
+      "id": "3996f506-b37f-444e-a386-18048f102348",
+      "name": "Extract new message ids",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1920,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT aswan.gmail_enqueue($1::jsonb) AS r;",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify($json) }}"
+        }
+      },
+      "id": "fa91ad49-1397-4578-a655-e4ea230eeb19",
+      "name": "Queue messages",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2160,
+        0
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "AswanCredPg00001",
+          "name": "Aswan Postgres"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT aswan.gmail_claim($1::int, 10) AS r;",
+        "options": {
+          "queryReplacement": "={{ ($('Load context').first().json.ctx.cfg.gmail || {}).batch_size || 20 }}"
+        }
+      },
+      "id": "300f4854-ef89-4af7-a487-abe757a4e601",
+      "name": "Claim batch",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2400,
+        0
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "AswanCredPg00001",
+          "name": "Aswan Postgres"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "const rows = $input.first().json.r || [];\nreturn rows.map((r) => ({ json: r }));\n"
+      },
+      "id": "7a92ad72-49f4-46ef-abea-a470ab9fcf0d",
+      "name": "Split claimed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2640,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $('Load context').first().json.ctx.cfg.api.gmail_base }}/gmail/v1/users/me/messages/{{ encodeURIComponent($json.message_id) }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "format",
+              "value": "full"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "4c93d22f-0276-4f76-ae17-2c08da1a3e9e",
+      "name": "Get message",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2880,
+        0
+      ],
+      "credentials": {
+        "googleOAuth2Api": {
+          "id": "AswanCredGoogle1",
+          "name": "Aswan Google OAuth2"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "jsCode": "// ---- bundled from src/ by scripts/build-workflows.js (do not edit here; edit src/ and rebuild)\nconst __defs = {};\nconst __cache = {};\nfunction __aswan(id) {\n  if (__cache[id]) return __cache[id].exports;\n  const module = { exports: {} };\n  __cache[id] = module;\n  __defs[id](module, module.exports);\n  return module.exports;\n}\n__defs[\"common/text\"] = function (module, exports) {\n/**\n * Text helpers shared by all modules. Pure JavaScript with no Node built-ins so the\n * same code runs inside n8n Code nodes (task runner sandbox) and in unit tests.\n */\n\nconst NAMED_ENTITIES = {\n  amp: '&', lt: '<', gt: '>', quot: '\"', apos: \"'\", nbsp: ' ', zwnj: '‌', zwj: '‍',\n  lrm: '‎', rlm: '‏', copy: '©', reg: '®', hellip: '…', mdash: '—', ndash: '–',\n  laquo: '«', raquo: '»', rsquo: '’', lsquo: '‘', rdquo: '”', ldquo: '“', bull: '•',\n  middot: '·', trade: '™', euro: '€', pound: '£', yen: '¥', times: '×', divide: '÷',\n};\n\nfunction decodeEntities(str) {\n  return String(str).replace(/&(#x[0-9a-f]+|#\\d+|[a-z][a-z0-9]*);/gi, (m, ent) => {\n    if (ent[0] === '#') {\n      const code = ent[1] === 'x' || ent[1] === 'X' ? parseInt(ent.slice(2), 16) : parseInt(ent.slice(1), 10);\n      if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) return m;\n      try { return String.fromCodePoint(code); } catch (e) { return m; }\n    }\n    const v = NAMED_ENTITIES[ent.toLowerCase()];\n    return v === undefined ? m : v;\n  });\n}\n\n/** Escape text for Telegram HTML parse mode (only &, <, > need escaping; quotes in attributes). */\nfunction escapeHtml(str) {\n  return String(str == null ? '' : str)\n    .replace(/&/g, '&amp;')\n    .replace(/</g, '&lt;')\n    .replace(/>/g, '&gt;')\n    .replace(/\"/g, '&quot;');\n}\n\nfunction normalizeWhitespace(str) {\n  return String(str == null ? '' : str)\n    .replace(/\\r\\n?/g, '\\n')\n    .replace(/[\\t\\f\\v ]+/g, ' ')\n    .replace(/[ ]+\\n/g, '\\n')\n    .replace(/\\n[ ]+/g, '\\n')\n    .replace(/[ ]{2,}/g, ' ')\n    .replace(/\\n{3,}/g, '\\n\\n')\n    .trim();\n}\n\n/** Convert an HTML email body into readable plain text. Never executes anything. */\nfunction htmlToText(html) {\n  let s = String(html == null ? '' : html);\n  s = s.replace(/<!--[\\s\\S]*?-->/g, ' ');\n  s = s.replace(/<(script|style|head|title|noscript|template)\\b[\\s\\S]*?<\\/\\1\\s*>/gi, ' ');\n  s = s.replace(/<br\\s*\\/?>/gi, '\\n');\n  s = s.replace(/<li\\b[^>]*>/gi, '\\n• ');\n  s = s.replace(/<\\/(p|div|tr|li|h[1-6]|table|blockquote|section|article|header|footer|ul|ol)\\s*>/gi, '\\n');\n  s = s.replace(/<(p|div|tr|h[1-6]|table|blockquote|hr)\\b[^>]*>/gi, '\\n');\n  s = s.replace(/<\\/t[dh]\\s*>/gi, ' ');\n  s = s.replace(/<[^>]+>/g, '');\n  s = decodeEntities(s);\n  return normalizeWhitespace(s);\n}\n\n/** Truncate by Unicode code points (safe for Arabic and emoji). */\nfunction truncate(str, max, suffix) {\n  const sfx = suffix === undefined ? '…' : suffix;\n  const chars = Array.from(String(str == null ? '' : str));\n  if (chars.length <= max) return chars.join('');\n  return chars.slice(0, Math.max(0, max - Array.from(sfx).length)).join('').trimEnd() + sfx;\n}\n\nconst B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';\nconst B64_LOOKUP = (() => {\n  const t = new Int16Array(256).fill(-1);\n  for (let i = 0; i < B64.length; i++) t[B64.charCodeAt(i)] = i;\n  t['-'.charCodeAt(0)] = 62;\n  t['_'.charCodeAt(0)] = 63;\n  return t;\n})();\n\n/** Decode standard or URL-safe base64 into a Uint8Array (pure JS). */\nfunction base64ToBytes(data) {\n  const clean = String(data || '').replace(/[^A-Za-z0-9+/\\-_]/g, '');\n  const out = new Uint8Array(Math.floor((clean.length * 3) / 4));\n  let buf = 0;\n  let bits = 0;\n  let n = 0;\n  for (let i = 0; i < clean.length; i++) {\n    const v = B64_LOOKUP[clean.charCodeAt(i)];\n    if (v < 0) continue;\n    buf = (buf << 6) | v;\n    bits += 6;\n    if (bits >= 8) {\n      bits -= 8;\n      out[n++] = (buf >> bits) & 0xff;\n    }\n  }\n  return out.subarray(0, n);\n}\n\nconst CHARSET_ALIASES = {\n  'utf8': 'utf-8', 'us-ascii': 'utf-8', 'ascii': 'utf-8', 'cp1256': 'windows-1256',\n  'arabic': 'iso-8859-6', 'latin1': 'iso-8859-1', 'cp1252': 'windows-1252',\n};\n\nfunction bytesToString(bytes, charset) {\n  let cs = String(charset || 'utf-8').trim().toLowerCase().replace(/^[\"']|[\"']$/g, '');\n  cs = CHARSET_ALIASES[cs] || cs;\n  try {\n    return new TextDecoder(cs, { fatal: false }).decode(bytes);\n  } catch (e) {\n    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);\n  }\n}\n\nfunction decodeQuotedPrintableWord(str) {\n  const bytes = [];\n  const s = str.replace(/_/g, ' ');\n  for (let i = 0; i < s.length; i++) {\n    if (s[i] === '=' && /^[0-9a-f]{2}$/i.test(s.substr(i + 1, 2))) {\n      bytes.push(parseInt(s.substr(i + 1, 2), 16));\n      i += 2;\n    } else {\n      bytes.push(s.charCodeAt(i) & 0xff);\n    }\n  }\n  return new Uint8Array(bytes);\n}\n\n/** Decode RFC 2047 encoded words (=?utf-8?B?...?=) that may appear in headers. */\nfunction decodeMimeWords(str) {\n  if (!str || str.indexOf('=?') === -1) return str || '';\n  return String(str)\n    .replace(/\\?=\\s+=\\?/g, '?==?')\n    .replace(/=\\?([^?]+)\\?([bqBQ])\\?([^?]*)\\?=/g, (m, cs, enc, text) => {\n      const bytes = enc.toUpperCase() === 'B' ? base64ToBytes(text) : decodeQuotedPrintableWord(text);\n      return bytesToString(bytes, cs.split('*')[0]);\n    });\n}\n\n/** Rough language detection: 'ar' when Arabic letters dominate, else 'en'. */\nfunction detectLanguage(str) {\n  const s = String(str || '');\n  const arabic = (s.match(/[؀-ۿݐ-ݿࢠ-ࣿ]/g) || []).length;\n  const latin = (s.match(/[A-Za-z]/g) || []).length;\n  if (arabic === 0 && latin === 0) return 'unknown';\n  return arabic >= latin ? 'ar' : 'en';\n}\n\nmodule.exports = {\n  decodeEntities,\n  escapeHtml,\n  normalizeWhitespace,\n  htmlToText,\n  truncate,\n  base64ToBytes,\n  bytesToString,\n  decodeMimeWords,\n  detectLanguage,\n};\n\n};\n__defs[\"gmail/parse\"] = function (module, exports) {\n/**\n * Parse a Gmail API `users.messages.get?format=full` response into the fields the\n * notification needs. Attachments are only described (name, type, size); their content\n * is never downloaded, opened, or executed.\n */\n\nconst text = __aswan(\"common/text\");\n\nfunction headerMap(headers) {\n  const map = {};\n  for (const h of headers || []) {\n    const k = String(h.name || '').toLowerCase();\n    if (!(k in map)) map[k] = String(h.value || '');\n  }\n  return map;\n}\n\nfunction getHeader(map, name) {\n  return text.decodeMimeWords(map[name.toLowerCase()] || '').trim();\n}\n\n/** Parse \"Name <email@x>\" / \"email@x\" / \"\\\"Last, First\\\" <e>\" into {name, email}. */\nfunction parseAddress(raw) {\n  const s = text.decodeMimeWords(String(raw || '')).trim();\n  if (!s) return { name: '', email: '' };\n  const angle = s.match(/^(.*?)<\\s*([^<>\\s]+@[^<>\\s]+)\\s*>\\s*$/);\n  if (angle) {\n    let name = angle[1].trim().replace(/^\"(.*)\"$/, '$1').replace(/\\\\\"/g, '\"').trim();\n    const email = angle[2].trim();\n    if (!name) name = email.split('@')[0];\n    return { name, email };\n  }\n  const bare = s.match(/([^\\s<>\"]+@[^\\s<>\"]+)/);\n  if (bare) {\n    const email = bare[1];\n    const rest = s.replace(bare[1], '').replace(/[()\"]/g, '').trim();\n    return { name: rest || email.split('@')[0], email };\n  }\n  return { name: s, email: '' };\n}\n\nfunction partCharset(part) {\n  const hm = headerMap(part.headers);\n  const ct = hm['content-type'] || part.mimeType || '';\n  const m = ct.match(/charset\\s*=\\s*\"?([^\";\\s]+)\"?/i);\n  return m ? m[1] : 'utf-8';\n}\n\nfunction decodePartBody(part) {\n  if (!part || !part.body || !part.body.data) return '';\n  return text.bytesToString(text.base64ToBytes(part.body.data), partCharset(part));\n}\n\nfunction isAttachmentPart(part) {\n  if (!part) return false;\n  if (part.filename && part.filename.length > 0) return true;\n  const hm = headerMap(part.headers);\n  const cd = hm['content-disposition'] || '';\n  return /^\\s*attachment/i.test(cd) && !!(part.body && part.body.attachmentId);\n}\n\nfunction attachmentName(part) {\n  if (part.filename) return text.decodeMimeWords(part.filename);\n  const hm = headerMap(part.headers);\n  const cd = hm['content-disposition'] || '';\n  const ext = cd.match(/filename\\*\\s*=\\s*([^']*)'[^']*'([^;]+)/i);\n  if (ext) {\n    try { return decodeURIComponent(ext[2]); } catch (e) { return ext[2]; }\n  }\n  const m = cd.match(/filename\\s*=\\s*\"?([^\";]+)\"?/i);\n  return m ? text.decodeMimeWords(m[1]) : 'بدون اسم';\n}\n\n/** Walk the MIME tree collecting text/plain, text/html and attachment descriptors. */\nfunction walk(part, acc) {\n  if (!part) return;\n  const mime = String(part.mimeType || '').toLowerCase();\n  if (isAttachmentPart(part)) {\n    acc.attachments.push({\n      filename: attachmentName(part),\n      mimeType: part.mimeType || 'application/octet-stream',\n      size: part.body && typeof part.body.size === 'number' ? part.body.size : null,\n    });\n    return;\n  }\n  if (Array.isArray(part.parts) && part.parts.length) {\n    for (const p of part.parts) walk(p, acc);\n    return;\n  }\n  if (mime === 'text/plain') acc.plain.push(decodePartBody(part));\n  else if (mime === 'text/html') acc.html.push(decodePartBody(part));\n}\n\nfunction gmailUrl(messageId, accountIndex) {\n  const idx = Number.isInteger(accountIndex) ? accountIndex : 0;\n  return `https://mail.google.com/mail/u/${idx}/#all/${encodeURIComponent(messageId)}`;\n}\n\n/**\n * Decide whether a message counts as \"incoming\" mail for notifications.\n * Drafts, chats, and mail sent by the account owner (without INBOX) are excluded;\n * spam/trash excluded unless enabled in config.\n */\nfunction isIncoming(labelIds, cfg) {\n  const labels = new Set(labelIds || []);\n  const c = cfg || {};\n  if (labels.has('DRAFT') || labels.has('CHAT')) return false;\n  if (labels.has('SENT') && !labels.has('INBOX')) return false;\n  if (labels.has('SPAM') && !c.include_spam) return false;\n  if (labels.has('TRASH') && !c.include_trash) return false;\n  return true;\n}\n\n/**\n * @param {object} msg Gmail API message resource (format=full)\n * @param {object} [opts] { bodyMaxChars, accountIndex }\n */\nfunction parseMessage(msg, opts) {\n  const o = opts || {};\n  if (!msg || !msg.id) throw new Error('Invalid Gmail message: missing id');\n  const payload = msg.payload || {};\n  const hm = headerMap(payload.headers);\n  const from = parseAddress(hm.from || '');\n  const acc = { plain: [], html: [], attachments: [] };\n  walk(payload, acc);\n\n  let body = '';\n  let bodyFormat = 'none';\n  const plain = acc.plain.map((s) => s.trim()).filter(Boolean).join('\\n\\n');\n  if (plain) {\n    body = text.normalizeWhitespace(plain);\n    bodyFormat = 'plain';\n  } else if (acc.html.length) {\n    body = text.htmlToText(acc.html.join('\\n'));\n    bodyFormat = 'html';\n  }\n  const bodyLength = Array.from(body).length;\n  const maxChars = o.bodyMaxChars || 12000;\n  const internal = msg.internalDate ? new Date(Number(msg.internalDate)) : null;\n  let receivedAt = internal && !Number.isNaN(internal.getTime()) ? internal : null;\n  if (!receivedAt && hm.date) {\n    const d = new Date(hm.date);\n    if (!Number.isNaN(d.getTime())) receivedAt = d;\n  }\n  const subject = getHeader(hm, 'subject');\n  return {\n    messageId: msg.id,\n    threadId: msg.threadId || null,\n    historyId: msg.historyId || null,\n    labelIds: msg.labelIds || [],\n    senderName: from.name,\n    senderEmail: from.email,\n    subject: subject || '(بدون موضوع)',\n    hasSubject: !!subject,\n    receivedAt: receivedAt ? receivedAt.toISOString() : null,\n    snippet: text.decodeEntities(msg.snippet || ''),\n    body: text.truncate(body, maxChars, '\\n[…]'),\n    bodyFormat,\n    bodyLength,\n    bodyTruncated: bodyLength > maxChars,\n    attachments: acc.attachments,\n    attachmentCount: acc.attachments.length,\n    attachmentNames: acc.attachments.map((a) => a.filename),\n    gmailUrl: gmailUrl(msg.id, o.accountIndex),\n    language: text.detectLanguage(`${subject}\\n${body}`),\n  };\n}\n\nmodule.exports = { parseMessage, parseAddress, isIncoming, gmailUrl, headerMap };\n\n};\n// ---- end of bundle\n\nconst gp = __aswan('gmail/parse');\nconst ctx = $('Load context').first().json.ctx;\nconst gcfg = ctx.cfg.gmail || {};\nconst claimed = $('Split claimed').all();\nconst out = [];\n$input.all().forEach((item, i) => {\n  const c = claimed[i].json;\n  const j = item.json || {};\n  if (j.error || !j.id) {\n    const txt = JSON.stringify(j.error || j);\n    if (/\\b404\\b|not found|notFound/i.test(txt)) {\n      out.push({ json: { kind: 'skip', message_id: c.message_id, skip_reason: 'deleted_before_processing' } });\n    } else {\n      out.push({ json: { kind: 'fail', message_id: c.message_id, error: txt.slice(0, 1500) } });\n    }\n    return;\n  }\n  try {\n    const parsed = gp.parseMessage(j, { bodyMaxChars: gcfg.body_max_chars || 12000, accountIndex: gcfg.account_index || 0 });\n    if (!gp.isIncoming(parsed.labelIds, gcfg)) {\n      out.push({ json: { kind: 'skip', message_id: c.message_id, skip_reason: 'not_incoming', parsed: Object.assign({}, parsed, { body: undefined }) } });\n    } else {\n      out.push({ json: { kind: 'notify', message_id: c.message_id, parsed } });\n    }\n  } catch (e) {\n    out.push({ json: { kind: 'fail', message_id: c.message_id, error: 'parse_error: ' + e.message } });\n  }\n});\nreturn out;\n"
+      },
+      "id": "d114862e-c6d4-404d-ab1c-be430221269c",
+      "name": "Parse messages",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3120,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "67d427c4-5c00-4277-a129-3c0c24bcd3c5",
+              "leftValue": "={{ $json.kind === 'notify' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "f062d69d-504d-408c-ae1d-2310d8cceed4",
+      "name": "Notify?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3360,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "AswanWF03AISumm0"
+        },
+        "mode": "once",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "id": "01b528a7-b25a-4877-a6c1-de19aa5059a9",
+      "name": "Summarize with AI (03)",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        3600,
+        0
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// ---- bundled from src/ by scripts/build-workflows.js (do not edit here; edit src/ and rebuild)\nconst __defs = {};\nconst __cache = {};\nfunction __aswan(id) {\n  if (__cache[id]) return __cache[id].exports;\n  const module = { exports: {} };\n  __cache[id] = module;\n  __defs[id](module, module.exports);\n  return module.exports;\n}\n__defs[\"common/text\"] = function (module, exports) {\n/**\n * Text helpers shared by all modules. Pure JavaScript with no Node built-ins so the\n * same code runs inside n8n Code nodes (task runner sandbox) and in unit tests.\n */\n\nconst NAMED_ENTITIES = {\n  amp: '&', lt: '<', gt: '>', quot: '\"', apos: \"'\", nbsp: ' ', zwnj: '‌', zwj: '‍',\n  lrm: '‎', rlm: '‏', copy: '©', reg: '®', hellip: '…', mdash: '—', ndash: '–',\n  laquo: '«', raquo: '»', rsquo: '’', lsquo: '‘', rdquo: '”', ldquo: '“', bull: '•',\n  middot: '·', trade: '™', euro: '€', pound: '£', yen: '¥', times: '×', divide: '÷',\n};\n\nfunction decodeEntities(str) {\n  return String(str).replace(/&(#x[0-9a-f]+|#\\d+|[a-z][a-z0-9]*);/gi, (m, ent) => {\n    if (ent[0] === '#') {\n      const code = ent[1] === 'x' || ent[1] === 'X' ? parseInt(ent.slice(2), 16) : parseInt(ent.slice(1), 10);\n      if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) return m;\n      try { return String.fromCodePoint(code); } catch (e) { return m; }\n    }\n    const v = NAMED_ENTITIES[ent.toLowerCase()];\n    return v === undefined ? m : v;\n  });\n}\n\n/** Escape text for Telegram HTML parse mode (only &, <, > need escaping; quotes in attributes). */\nfunction escapeHtml(str) {\n  return String(str == null ? '' : str)\n    .replace(/&/g, '&amp;')\n    .replace(/</g, '&lt;')\n    .replace(/>/g, '&gt;')\n    .replace(/\"/g, '&quot;');\n}\n\nfunction normalizeWhitespace(str) {\n  return String(str == null ? '' : str)\n    .replace(/\\r\\n?/g, '\\n')\n    .replace(/[\\t\\f\\v ]+/g, ' ')\n    .replace(/[ ]+\\n/g, '\\n')\n    .replace(/\\n[ ]+/g, '\\n')\n    .replace(/[ ]{2,}/g, ' ')\n    .replace(/\\n{3,}/g, '\\n\\n')\n    .trim();\n}\n\n/** Convert an HTML email body into readable plain text. Never executes anything. */\nfunction htmlToText(html) {\n  let s = String(html == null ? '' : html);\n  s = s.replace(/<!--[\\s\\S]*?-->/g, ' ');\n  s = s.replace(/<(script|style|head|title|noscript|template)\\b[\\s\\S]*?<\\/\\1\\s*>/gi, ' ');\n  s = s.replace(/<br\\s*\\/?>/gi, '\\n');\n  s = s.replace(/<li\\b[^>]*>/gi, '\\n• ');\n  s = s.replace(/<\\/(p|div|tr|li|h[1-6]|table|blockquote|section|article|header|footer|ul|ol)\\s*>/gi, '\\n');\n  s = s.replace(/<(p|div|tr|h[1-6]|table|blockquote|hr)\\b[^>]*>/gi, '\\n');\n  s = s.replace(/<\\/t[dh]\\s*>/gi, ' ');\n  s = s.replace(/<[^>]+>/g, '');\n  s = decodeEntities(s);\n  return normalizeWhitespace(s);\n}\n\n/** Truncate by Unicode code points (safe for Arabic and emoji). */\nfunction truncate(str, max, suffix) {\n  const sfx = suffix === undefined ? '…' : suffix;\n  const chars = Array.from(String(str == null ? '' : str));\n  if (chars.length <= max) return chars.join('');\n  return chars.slice(0, Math.max(0, max - Array.from(sfx).length)).join('').trimEnd() + sfx;\n}\n\nconst B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';\nconst B64_LOOKUP = (() => {\n  const t = new Int16Array(256).fill(-1);\n  for (let i = 0; i < B64.length; i++) t[B64.charCodeAt(i)] = i;\n  t['-'.charCodeAt(0)] = 62;\n  t['_'.charCodeAt(0)] = 63;\n  return t;\n})();\n\n/** Decode standard or URL-safe base64 into a Uint8Array (pure JS). */\nfunction base64ToBytes(data) {\n  const clean = String(data || '').replace(/[^A-Za-z0-9+/\\-_]/g, '');\n  const out = new Uint8Array(Math.floor((clean.length * 3) / 4));\n  let buf = 0;\n  let bits = 0;\n  let n = 0;\n  for (let i = 0; i < clean.length; i++) {\n    const v = B64_LOOKUP[clean.charCodeAt(i)];\n    if (v < 0) continue;\n    buf = (buf << 6) | v;\n    bits += 6;\n    if (bits >= 8) {\n      bits -= 8;\n      out[n++] = (buf >> bits) & 0xff;\n    }\n  }\n  return out.subarray(0, n);\n}\n\nconst CHARSET_ALIASES = {\n  'utf8': 'utf-8', 'us-ascii': 'utf-8', 'ascii': 'utf-8', 'cp1256': 'windows-1256',\n  'arabic': 'iso-8859-6', 'latin1': 'iso-8859-1', 'cp1252': 'windows-1252',\n};\n\nfunction bytesToString(bytes, charset) {\n  let cs = String(charset || 'utf-8').trim().toLowerCase().replace(/^[\"']|[\"']$/g, '');\n  cs = CHARSET_ALIASES[cs] || cs;\n  try {\n    return new TextDecoder(cs, { fatal: false }).decode(bytes);\n  } catch (e) {\n    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);\n  }\n}\n\nfunction decodeQuotedPrintableWord(str) {\n  const bytes = [];\n  const s = str.replace(/_/g, ' ');\n  for (let i = 0; i < s.length; i++) {\n    if (s[i] === '=' && /^[0-9a-f]{2}$/i.test(s.substr(i + 1, 2))) {\n      bytes.push(parseInt(s.substr(i + 1, 2), 16));\n      i += 2;\n    } else {\n      bytes.push(s.charCodeAt(i) & 0xff);\n    }\n  }\n  return new Uint8Array(bytes);\n}\n\n/** Decode RFC 2047 encoded words (=?utf-8?B?...?=) that may appear in headers. */\nfunction decodeMimeWords(str) {\n  if (!str || str.indexOf('=?') === -1) return str || '';\n  return String(str)\n    .replace(/\\?=\\s+=\\?/g, '?==?')\n    .replace(/=\\?([^?]+)\\?([bqBQ])\\?([^?]*)\\?=/g, (m, cs, enc, text) => {\n      const bytes = enc.toUpperCase() === 'B' ? base64ToBytes(text) : decodeQuotedPrintableWord(text);\n      return bytesToString(bytes, cs.split('*')[0]);\n    });\n}\n\n/** Rough language detection: 'ar' when Arabic letters dominate, else 'en'. */\nfunction detectLanguage(str) {\n  const s = String(str || '');\n  const arabic = (s.match(/[؀-ۿݐ-ݿࢠ-ࣿ]/g) || []).length;\n  const latin = (s.match(/[A-Za-z]/g) || []).length;\n  if (arabic === 0 && latin === 0) return 'unknown';\n  return arabic >= latin ? 'ar' : 'en';\n}\n\nmodule.exports = {\n  decodeEntities,\n  escapeHtml,\n  normalizeWhitespace,\n  htmlToText,\n  truncate,\n  base64ToBytes,\n  bytesToString,\n  decodeMimeWords,\n  detectLanguage,\n};\n\n};\n__defs[\"common/time\"] = function (module, exports) {\n/** Date/time helpers. Default timezone Africa/Cairo, Arabic month/day names, Latin digits. */\n\nconst DEFAULT_TZ = 'Africa/Cairo';\nconst AR_LOCALE = 'ar-EG-u-nu-latn';\n\nfunction toDate(value) {\n  if (value instanceof Date) return value;\n  if (value === null || value === undefined || value === '') return null;\n  if (typeof value === 'number' || /^\\d+$/.test(String(value))) {\n    const n = Number(value);\n    // Gmail internalDate is epoch milliseconds; treat 10-digit values as seconds.\n    return new Date(n < 1e11 ? n * 1000 : n);\n  }\n  const d = new Date(value);\n  return Number.isNaN(d.getTime()) ? null : d;\n}\n\n/** e.g. \"الثلاثاء، 1 ديسمبر 2026، 9:05 م\" */\nfunction formatDateTime(value, tz) {\n  const d = toDate(value);\n  if (!d) return 'غير معروف';\n  return new Intl.DateTimeFormat(AR_LOCALE, {\n    timeZone: tz || DEFAULT_TZ,\n    weekday: 'long', year: 'numeric', month: 'long', day: 'numeric',\n    hour: 'numeric', minute: '2-digit', hour12: true,\n  }).format(d);\n}\n\nfunction formatDate(value, tz) {\n  const d = toDate(value);\n  if (!d) return 'غير معروف';\n  return new Intl.DateTimeFormat(AR_LOCALE, {\n    timeZone: tz || DEFAULT_TZ, year: 'numeric', month: 'long', day: 'numeric',\n  }).format(d);\n}\n\nfunction formatTime(value, tz) {\n  const d = toDate(value);\n  if (!d) return '';\n  return new Intl.DateTimeFormat(AR_LOCALE, {\n    timeZone: tz || DEFAULT_TZ, hour: 'numeric', minute: '2-digit', hour12: true,\n  }).format(d);\n}\n\n/** Wall-clock parts in the given timezone. */\nfunction zonedParts(value, tz) {\n  const d = toDate(value) || new Date();\n  const parts = new Intl.DateTimeFormat('en-GB', {\n    timeZone: tz || DEFAULT_TZ, year: 'numeric', month: '2-digit', day: '2-digit',\n    hour: '2-digit', minute: '2-digit', hourCycle: 'h23',\n  }).formatToParts(d);\n  const get = (t) => Number(parts.find((p) => p.type === t).value);\n  return { year: get('year'), month: get('month'), day: get('day'), hour: get('hour'), minute: get('minute') };\n}\n\n/** 'YYYY-MM-DD' of the date in the given timezone. */\nfunction dateKey(value, tz) {\n  const p = zonedParts(value, tz);\n  return `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`;\n}\n\nmodule.exports = { DEFAULT_TZ, toDate, formatDateTime, formatDate, formatTime, zonedParts, dateKey };\n\n};\n__defs[\"drive/classify\"] = function (module, exports) {\n/**\n * Google Drive change classification.\n *\n * The Drive Changes API reports THAT a file changed and its CURRENT metadata, not what\n * changed. We compare the current metadata with the snapshot stored in PostgreSQL to\n * derive the operation (created / modified / renamed / moved / trashed / restored /\n * deleted / shared / permissions_changed / folder_created / folder_renamed / added).\n * Several edits between two polls collapse into one change; see docs/limitations.md.\n */\n\nconst FOLDER_MIME = 'application/vnd.google-apps.folder';\n\n/** Fields requested from the Drive API for every file. Keep in sync with workflows. */\nconst FILE_FIELDS = 'id,name,mimeType,parents,trashed,explicitlyTrashed,createdTime,modifiedTime,version,md5Checksum,headRevisionId,shared,ownedByMe,webViewLink,permissionIds,lastModifyingUser(displayName,emailAddress),size';\nconst CHANGE_FIELDS = `nextPageToken,newStartPageToken,changes(changeType,removed,fileId,time,file(${FILE_FIELDS}))`;\nconst LIST_FIELDS = `nextPageToken,files(${FILE_FIELDS})`;\n\nfunction sortedUnique(arr) {\n  return Array.from(new Set((arr || []).map(String))).sort();\n}\n\n/** Normalize a Drive API File resource into the snapshot shape stored in the DB. */\nfunction normalizeFile(file) {\n  if (!file || !file.id) return null;\n  const lm = file.lastModifyingUser || {};\n  return {\n    file_id: file.id,\n    name: file.name || '',\n    mime_type: file.mimeType || 'application/octet-stream',\n    is_folder: file.mimeType === FOLDER_MIME,\n    parents: sortedUnique(file.parents),\n    trashed: file.trashed === true,\n    created_time: file.createdTime || null,\n    modified_time: file.modifiedTime || null,\n    version: file.version != null ? String(file.version) : null,\n    md5: file.md5Checksum || null,\n    head_revision_id: file.headRevisionId || null,\n    shared: file.shared === true,\n    owned_by_me: file.ownedByMe !== false,\n    web_view_link: file.webViewLink || `https://drive.google.com/open?id=${encodeURIComponent(file.id)}`,\n    permission_ids: Array.isArray(file.permissionIds) ? sortedUnique(file.permissionIds) : null,\n    last_modifier_name: lm.displayName || null,\n    last_modifier_email: lm.emailAddress || null,\n    size: file.size != null ? String(file.size) : null,\n  };\n}\n\n/** Normalize one Drive Change resource. Shared-drive (changeType=drive) entries are ignored. */\nfunction normalizeChange(change) {\n  if (!change) return null;\n  if (change.changeType && change.changeType !== 'file') return null;\n  const fileId = change.fileId || (change.file && change.file.id);\n  if (!fileId) return null;\n  return {\n    file_id: fileId,\n    removed: change.removed === true || !change.file,\n    time: change.time || null,\n    file: change.removed ? null : normalizeFile(change.file),\n  };\n}\n\nfunction sameArray(a, b) {\n  if (!a || !b) return a === b;\n  if (a.length !== b.length) return false;\n  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;\n  return true;\n}\n\nfunction ms(v) {\n  const t = v ? Date.parse(v) : NaN;\n  return Number.isNaN(t) ? null : t;\n}\n\nfunction makeEvent(op, cur, prev, change, source, extra) {\n  const base = cur || prev;\n  const stampSource = op === 'deleted' ? change.time || (prev && prev.modified_time)\n    : (cur && cur.modified_time) || change.time;\n  let stamp = stampSource || 'na';\n  if (op === 'shared' || op === 'permissions_changed') stamp = (cur.permission_ids || []).join('.') || stamp;\n  if (op === 'moved' || op === 'renamed' || op === 'folder_renamed') {\n    stamp = `${stamp}|${op === 'moved' ? (cur.parents || []).join('.') : cur.name}`;\n  }\n  return Object.assign({\n    event_key: `drive:${base.file_id}:${op}:${stamp}`,\n    file_id: base.file_id,\n    operation: op,\n    file_name: base.name,\n    mime_type: base.mime_type,\n    is_folder: base.is_folder,\n    parents: base.parents || [],\n    previous_name: null,\n    previous_parents: null,\n    modified_time: base.modified_time,\n    change_time: change.time || null,\n    actor_name: cur ? cur.last_modifier_name : null,\n    actor_email: cur ? cur.last_modifier_email : null,\n    web_view_link: base.web_view_link,\n    source: source || 'changes',\n  }, extra || {});\n}\n\n/**\n * Classify one normalized change against the previous snapshot.\n * @param {object} change   normalized change ({file_id, removed, time, file})\n * @param {object|null} prev previous snapshot row (may include deleted_at)\n * @param {object} [ctx]     {baselineAt: ISO time monitoring started, source}\n * @returns {{events: object[], snapshot: object|null, tombstone: boolean}}\n */\nfunction classifyChange(change, prev, ctx) {\n  const c = ctx || {};\n  const source = c.source || 'changes';\n  const events = [];\n  const prevLive = prev && !prev.deleted_at ? prev : null;\n\n  if (change.removed) {\n    if (prevLive && !c.isRoot) events.push(makeEvent('deleted', null, prevLive, change, source));\n    return { events, snapshot: null, tombstone: !!prevLive };\n  }\n\n  const cur = change.file;\n  if (!cur) return { events, snapshot: null, tombstone: false };\n\n  if (!prevLive) {\n    if (cur.trashed) return { events, snapshot: cur, tombstone: false };\n    const baseline = ms(c.baselineAt);\n    const created = ms(cur.created_time);\n    const existedBefore = baseline !== null && created !== null && created < baseline;\n    let op;\n    if (prev && prev.deleted_at) op = 'added';\n    else if (!existedBefore) op = cur.is_folder ? 'folder_created' : 'created';\n    else if (!cur.owned_by_me) op = 'added';\n    else op = 'modified';\n    if (op === 'modified' && cur.is_folder) return { events, snapshot: cur, tombstone: false };\n    events.push(makeEvent(op, cur, null, change, source));\n    return { events, snapshot: cur, tombstone: false };\n  }\n\n  // Trash state changes take precedence: other diffs are usually side effects.\n  if (cur.trashed && !prevLive.trashed) {\n    events.push(makeEvent('trashed', cur, prevLive, change, source));\n    return { events, snapshot: cur, tombstone: false };\n  }\n  if (!cur.trashed && prevLive.trashed) {\n    events.push(makeEvent('restored', cur, prevLive, change, source));\n    return { events, snapshot: cur, tombstone: false };\n  }\n  if (cur.trashed) return { events, snapshot: cur, tombstone: false };\n\n  if (cur.name !== prevLive.name) {\n    events.push(makeEvent(cur.is_folder ? 'folder_renamed' : 'renamed', cur, prevLive, change, source,\n      { previous_name: prevLive.name }));\n  }\n  if (!sameArray(cur.parents, prevLive.parents) && (prevLive.parents || []).length + (cur.parents || []).length > 0) {\n    events.push(makeEvent('moved', cur, prevLive, change, source, { previous_parents: prevLive.parents || [] }));\n  }\n  if (prevLive.permission_ids && cur.permission_ids && !sameArray(cur.permission_ids, prevLive.permission_ids)) {\n    const before = new Set(prevLive.permission_ids);\n    const added = cur.permission_ids.filter((p) => !before.has(p));\n    events.push(makeEvent(added.length ? 'shared' : 'permissions_changed', cur, prevLive, change, source,\n      { details: { added_permissions: added.length, removed_permissions: prevLive.permission_ids.filter((p) => !cur.permission_ids.includes(p)).length } }));\n  } else if (cur.shared && !prevLive.shared) {\n    // permissionIds not visible (e.g. file owned by someone else): fall back to the shared flag.\n    events.push(makeEvent('shared', cur, prevLive, change, source));\n  }\n\n  if (!cur.is_folder) {\n    const contentChanged =\n      (cur.md5 && prevLive.md5 && cur.md5 !== prevLive.md5) ||\n      (cur.head_revision_id && prevLive.head_revision_id && cur.head_revision_id !== prevLive.head_revision_id);\n    const newer = ms(cur.modified_time) !== null && ms(prevLive.modified_time) !== null &&\n      ms(cur.modified_time) > ms(prevLive.modified_time);\n    // Binary files expose a checksum/revision: trust it. Google Docs/Sheets/Slides have\n    // neither, so a newer modifiedTime with no other detected change means \"modified\".\n    const comparable = (cur.md5 || cur.head_revision_id) && (prevLive.md5 || prevLive.head_revision_id);\n    if (contentChanged || (!comparable && newer && events.length === 0)) {\n      events.push(makeEvent('modified', cur, prevLive, change, source));\n    }\n  }\n  return { events, snapshot: cur, tombstone: false };\n}\n\n/**\n * Classify a batch of normalized changes. Later changes for the same file see the\n * snapshot produced by earlier ones.\n * @param {object[]} changes\n * @param {Object<string, object>} snapshots map file_id -> snapshot\n * @param {object} ctx {baselineAt, rootId, source}\n */\nfunction classifyBatch(changes, snapshots, ctx) {\n  const c = ctx || {};\n  const state = Object.assign({}, snapshots || {});\n  const events = [];\n  const upserts = {};\n  const tombstones = new Set();\n  for (const ch of changes) {\n    if (!ch) continue;\n    const prev = state[ch.file_id] || null;\n    const r = classifyChange(ch, prev, Object.assign({}, c, { isRoot: ch.file_id === c.rootId }));\n    events.push(...r.events);\n    if (r.snapshot) {\n      state[ch.file_id] = r.snapshot;\n      upserts[ch.file_id] = r.snapshot;\n      tombstones.delete(ch.file_id);\n    } else if (r.tombstone) {\n      state[ch.file_id] = Object.assign({}, prev, { deleted_at: ch.time || new Date().toISOString() });\n      tombstones.add(ch.file_id);\n      delete upserts[ch.file_id];\n    }\n  }\n  const seen = new Set();\n  const unique = events.filter((e) => (seen.has(e.event_key) ? false : (seen.add(e.event_key), true)));\n  return { events: unique, snapshots: Object.values(upserts), tombstones: Array.from(tombstones) };\n}\n\n/**\n * Periodic reconciliation: turn a complete files.list listing into synthetic changes,\n * including removals for snapshot files that no longer appear.\n */\nfunction reconcileListing(listedFiles, snapshotIds, ctx) {\n  const c = ctx || {};\n  const now = c.now || new Date().toISOString();\n  const changes = [];\n  const present = new Set();\n  for (const f of listedFiles || []) {\n    const n = normalizeFile(f);\n    if (!n) continue;\n    present.add(n.file_id);\n    changes.push({ file_id: n.file_id, removed: false, time: n.modified_time || now, file: n });\n  }\n  for (const id of snapshotIds || []) {\n    if (!present.has(id) && id !== c.rootId) changes.push({ file_id: id, removed: true, time: now, file: null });\n  }\n  return changes;\n}\n\nconst MIME_LABELS = {\n  'application/vnd.google-apps.document': 'مستند Google',\n  'application/vnd.google-apps.spreadsheet': 'جدول بيانات Google',\n  'application/vnd.google-apps.presentation': 'عرض تقديمي Google',\n  'application/vnd.google-apps.form': 'نموذج Google',\n  'application/vnd.google-apps.drawing': 'رسم Google',\n  'application/vnd.google-apps.folder': 'مجلد',\n  'application/vnd.google-apps.shortcut': 'اختصار',\n  'application/pdf': 'ملف PDF',\n  'application/msword': 'مستند Word',\n  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'مستند Word',\n  'application/vnd.ms-excel': 'جدول Excel',\n  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'جدول Excel',\n  'application/vnd.ms-powerpoint': 'عرض PowerPoint',\n  'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'عرض PowerPoint',\n  'text/plain': 'ملف نصي',\n  'text/csv': 'ملف CSV',\n  'application/zip': 'ملف مضغوط',\n  'application/x-rar-compressed': 'ملف مضغوط',\n};\n\nfunction mimeLabel(mime) {\n  if (!mime) return 'غير معروف';\n  if (MIME_LABELS[mime]) return MIME_LABELS[mime];\n  if (mime.startsWith('image/')) return 'صورة';\n  if (mime.startsWith('video/')) return 'فيديو';\n  if (mime.startsWith('audio/')) return 'ملف صوتي';\n  if (mime.startsWith('text/')) return 'ملف نصي';\n  if (mime.startsWith('application/vnd.google-apps.')) return 'ملف Google';\n  return mime;\n}\n\nconst OPERATION_LABELS = {\n  created: 'إنشاء ملف جديد',\n  folder_created: 'إنشاء مجلد جديد',\n  modified: 'تعديل',\n  renamed: 'إعادة تسمية',\n  folder_renamed: 'إعادة تسمية مجلد',\n  moved: 'نقل',\n  trashed: 'نقل إلى سلة المهملات',\n  restored: 'استعادة من سلة المهملات',\n  deleted: 'حذف',\n  shared: 'مشاركة',\n  permissions_changed: 'تغيير الصلاحيات',\n  added: 'إضافة (تمت مشاركته معك)',\n};\n\nfunction operationLabel(op) {\n  return OPERATION_LABELS[op] || op;\n}\n\nmodule.exports = {\n  FOLDER_MIME, FILE_FIELDS, CHANGE_FIELDS, LIST_FIELDS,\n  normalizeFile, normalizeChange, classifyChange, classifyBatch, reconcileListing,\n  mimeLabel, operationLabel, OPERATION_LABELS,\n};\n\n};\n__defs[\"notifications/format\"] = function (module, exports) {\n/**\n * Arabic Telegram message templates (HTML parse mode). Every dynamic value is escaped.\n * Telegram limits a message to 4096 characters; long sections are truncated so the\n * final message always fits.\n */\n\nconst text = __aswan(\"common/text\");\nconst time = __aswan(\"common/time\");\nconst drive = __aswan(\"drive/classify\");\n\nconst MAX_LEN = 4000;\nconst esc = text.escapeHtml;\n\nfunction bullets(items, max) {\n  return (items || []).slice(0, max || 6).map((s) => `• ${esc(text.truncate(s, 250))}`).join('\\n');\n}\n\nfunction link(url, label) {\n  if (!url || !/^https:\\/\\//i.test(url)) return '';\n  return `🔗 <a href=\"${esc(url)}\">${esc(label)}</a>`;\n}\n\nfunction fit(msg) {\n  if (Array.from(msg).length <= MAX_LEN) return msg;\n  // Truncation must not cut through an HTML tag or entity: cut on a line boundary.\n  const lines = msg.split('\\n');\n  const out = [];\n  let len = 0;\n  const tail = lines.slice(-2); // keep date + link lines\n  const tailLen = Array.from(tail.join('\\n')).length + 4;\n  for (const l of lines.slice(0, -2)) {\n    const n = Array.from(l).length + 1;\n    if (len + n + tailLen > MAX_LEN) break;\n    out.push(l);\n    len += n;\n  }\n  return `${out.join('\\n')}\\n…\\n${tail.join('\\n')}`;\n}\n\n/**\n * New email notification.\n * @param {object} p parsed message (gmail/parse.js)\n * @param {object} s summary (ai/summarize.js validated summary or fallback)\n * @param {object} [opts] {tz}\n */\nfunction gmailNotification(p, s, opts) {\n  const tz = (opts && opts.tz) || time.DEFAULT_TZ;\n  const sum = s || {};\n  const lines = [];\n  lines.push(`📧 <b>رسالة بريد إلكتروني جديدة</b>${sum.importance === 'high' ? ' 🔴 <b>مهمة</b>' : ''}`);\n  lines.push('');\n  lines.push(`<b>المرسل:</b> ${esc(p.senderName || 'غير معروف')}`);\n  lines.push(`<b>البريد الإلكتروني:</b> ${esc(p.senderEmail || 'غير معروف')}`);\n  lines.push(`<b>الموضوع:</b> ${esc(text.truncate(p.subject, 300))}`);\n  lines.push('');\n  if (sum.ai_status === 'disabled') {\n    // AI is off: only Gmail's own short snippet is shown, nothing was sent to OpenAI.\n    lines.push('<b>مقتطف من الرسالة:</b>');\n    lines.push(sum.snippet ? `<i>${esc(sum.snippet)}</i>` : '(لا يوجد مقتطف)');\n  } else {\n    lines.push('<b>ملخص الرسالة:</b>');\n    if (sum.summary) {\n      lines.push(esc(sum.summary));\n    } else if (sum.snippet) {\n      lines.push(`⚠️ الملخص الذكي غير متاح حاليًا. مقتطف قصير من الرسالة:\\n<i>${esc(sum.snippet)}</i>`);\n    } else {\n      lines.push('⚠️ الملخص الذكي غير متاح حاليًا.');\n    }\n  }\n  if ((sum.required_actions || []).length) {\n    lines.push('');\n    lines.push('<b>الإجراءات المطلوبة:</b>');\n    lines.push(bullets(sum.required_actions));\n  }\n  if ((sum.deadlines || []).length) {\n    lines.push('');\n    lines.push('<b>⏰ المواعيد النهائية:</b>');\n    lines.push(sum.deadlines.slice(0, 5).map((d) => `• ${esc(d.description)}${d.date ? `: ${esc(d.date)}` : ''}`).join('\\n'));\n  }\n  if (sum.requires_response) {\n    lines.push('');\n    lines.push('↩️ <b>تتطلب هذه الرسالة ردًا.</b>');\n  }\n  lines.push('');\n  lines.push(`<b>عدد المرفقات:</b> ${p.attachmentCount || 0}`);\n  if ((p.attachmentNames || []).length) {\n    lines.push('<b>أسماء المرفقات:</b>');\n    lines.push(p.attachmentNames.slice(0, 20).map((n) => `• ${esc(text.truncate(n, 150))}`).join('\\n'));\n    if (p.attachmentNames.length > 20) lines.push(`• … و${p.attachmentNames.length - 20} مرفقات أخرى`);\n  }\n  lines.push('');\n  lines.push(`<b>التاريخ:</b> ${esc(time.formatDateTime(p.receivedAt, tz))}`);\n  lines.push(link(p.gmailUrl, 'فتح الرسالة في Gmail'));\n  return fit(lines.join('\\n'));\n}\n\nfunction folderPathText(path) {\n  return path && path.length ? path : 'غير معروف';\n}\n\n/**\n * Drive event notification.\n * @param {object} e drive event row (with folder_path / previous_folder_path from DB)\n */\nfunction driveNotification(e, opts) {\n  const tz = (opts && opts.tz) || time.DEFAULT_TZ;\n  const lines = [];\n  lines.push('📁 <b>تحديث Google Drive</b>');\n  lines.push('');\n  lines.push(`<b>اسم الملف:</b> ${esc(text.truncate(e.file_name || 'بدون اسم', 300))}`);\n  lines.push(`<b>العملية:</b> ${esc(drive.operationLabel(e.operation))}`);\n  lines.push(`<b>نوع الملف:</b> ${esc(drive.mimeLabel(e.mime_type))}`);\n  lines.push(`<b>المجلد:</b> ${esc(folderPathText(e.folder_path))}`);\n  if (e.previous_name) lines.push(`<b>الاسم السابق:</b> ${esc(e.previous_name)}`);\n  if (e.operation === 'moved') lines.push(`<b>المجلد السابق:</b> ${esc(folderPathText(e.previous_folder_path))}`);\n  if (e.actor_name || e.actor_email) {\n    lines.push(`<b>بواسطة:</b> ${esc(e.actor_name || '')}${e.actor_email ? ` (${esc(e.actor_email)})` : ''}`);\n  }\n  if (e.operation === 'deleted') lines.push('ℹ️ البيانات المعروضة محفوظة من آخر حالة معروفة للملف، وقد لا يعمل الرابط.');\n  if (e.source === 'reconcile') lines.push('ℹ️ تم اكتشاف هذا التغيير أثناء المطابقة الدورية.');\n  lines.push('');\n  lines.push(`<b>التاريخ:</b> ${esc(time.formatDateTime(e.change_time || e.modified_time, tz))}`);\n  lines.push(link(e.web_view_link, 'فتح الملف على Google Drive'));\n  return fit(lines.join('\\n'));\n}\n\n/** One aggregated message when many Drive events arrive at once (bulk upload, reconcile). */\nfunction driveBurstNotification(events, opts) {\n  const tz = (opts && opts.tz) || time.DEFAULT_TZ;\n  const counts = {};\n  for (const e of events) counts[e.operation] = (counts[e.operation] || 0) + 1;\n  const lines = ['📁 <b>تحديثات متعددة في Google Drive</b>', '',\n    `تم رصد <b>${events.length}</b> تغييرًا دفعة واحدة:`];\n  for (const op of Object.keys(counts)) lines.push(`• ${esc(drive.operationLabel(op))}: ${counts[op]}`);\n  lines.push('');\n  lines.push('<b>أمثلة:</b>');\n  for (const e of events.slice(0, 10)) {\n    lines.push(`• ${esc(drive.operationLabel(e.operation))}: ${esc(text.truncate(e.file_name || '', 80))}`);\n  }\n  lines.push('');\n  lines.push('استخدم /drive لعرض آخر الأحداث.');\n  lines.push(`<b>التاريخ:</b> ${esc(time.formatDateTime(new Date(), tz))}`);\n  return fit(lines.join('\\n'));\n}\n\n/** Daily summary. `stats` comes from aswan.daily_stats(). */\nfunction dailySummary(stats, opts) {\n  const tz = (opts && opts.tz) || time.DEFAULT_TZ;\n  const g = stats.gmail || {};\n  const d = stats.drive || {};\n  const ai = stats.ai || {};\n  const lines = [];\n  lines.push('📊 <b>الملخص اليومي</b> Aswan Berenice Project');\n  lines.push(`<i>${esc(time.formatDate(stats.day_start || new Date(), tz))}</i>`);\n  lines.push('');\n  lines.push('📧 <b>Gmail:</b>');\n  lines.push(`الرسائل الجديدة: ${g.total || 0}`);\n  lines.push(`الرسائل المهمة: ${g.important || 0}`);\n  lines.push(`رسائل بمرفقات: ${g.with_attachments || 0}`);\n  lines.push('');\n  lines.push('📁 <b>Google Drive:</b>');\n  lines.push(`ملفات جديدة: ${d.created || 0}`);\n  lines.push(`ملفات معدلة: ${d.modified || 0}`);\n  lines.push(`ملفات محذوفة: ${d.deleted || 0}`);\n  lines.push(`ملفات تمت مشاركتها: ${d.shared || 0}`);\n  lines.push(`تغييرات أخرى: ${d.other || 0}`);\n  const actions = ai.actions || [];\n  lines.push('');\n  lines.push('📝 <b>أهم الإجراءات:</b>');\n  if (actions.length) {\n    actions.slice(0, 10).forEach((a, i) => lines.push(`${i + 1}. ${esc(text.truncate(a, 200))}`));\n  } else {\n    lines.push('لا توجد إجراءات مستخرجة اليوم.');\n  }\n  if ((ai.pending_requests || []).length) {\n    lines.push('');\n    lines.push('↩️ <b>طلبات بانتظار الرد:</b>');\n    ai.pending_requests.slice(0, 8).forEach((r) => lines.push(`• ${esc(text.truncate(r, 200))}`));\n  }\n  if ((ai.deadlines || []).length) {\n    lines.push('');\n    lines.push('⏰ <b>المواعيد النهائية المذكورة:</b>');\n    ai.deadlines.slice(0, 8).forEach((x) => lines.push(`• ${esc(text.truncate(x.description || '', 150))}${x.date ? `: ${esc(x.date)}` : ''}`));\n  }\n  if (g.ai_unavailable) {\n    lines.push('');\n    lines.push(`⚠️ تعذر تلخيص ${g.ai_unavailable} رسالة بالذكاء الاصطناعي.`);\n  }\n  return fit(lines.join('\\n'));\n}\n\nmodule.exports = { gmailNotification, driveNotification, driveBurstNotification, dailySummary, bullets, fit, MAX_LEN };\n\n};\n// ---- end of bundle\n\nconst fmt = __aswan('notifications/format');\nconst tz = $('Load context').first().json.ctx.cfg.timezone || 'Africa/Cairo';\nconst parsedById = {};\nfor (const it of $('Parse messages').all()) if (it.json.kind === 'notify') parsedById[it.json.message_id] = it.json.parsed;\nconst out = [];\nfor (const it of $input.all()) {\n  const id = it.json.message_id;\n  const parsed = parsedById[id];\n  if (!parsed) continue;\n  const summary = it.json.summary || {};\n  out.push({ json: {\n    dedupe_key: 'gmail:' + id, event_type: 'gmail', event_ref: id, details_callback: 'g:' + id,\n    text: fmt.gmailNotification(parsed, summary, { tz }),\n    message_id: id, summary,\n  } });\n}\nreturn out;\n"
+      },
+      "id": "82537931-ff94-4c83-a956-5752d88bf4c5",
+      "name": "Build notifications",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3840,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "AswanWF04Dispat0"
+        },
+        "mode": "once",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "id": "d277e656-76a9-4fe3-a5a8-41e8d1ba88bd",
+      "name": "Send to Telegram (04)",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        4080,
+        0
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT aswan.delivery_status($1::jsonb) AS r;",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify({ keys: $('Build notifications').all().map((i) => i.json.dedupe_key) }) }}"
+        }
+      },
+      "id": "e7f21853-1cf3-461f-ac33-a713d3008436",
+      "name": "Delivery status",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        4320,
+        0
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "AswanCredPg00001",
+          "name": "Aswan Postgres"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "jsCode": "const status = $input.first().json.r || {};\nconst parsedById = {};\nfor (const it of $('Parse messages').all()) if (it.json.kind === 'notify') parsedById[it.json.message_id] = it.json.parsed;\nconst results = $('Build notifications').all().map((it) => {\n  const n = it.json;\n  const s = status[n.dedupe_key] || {};\n  const data = Object.assign({}, parsedById[n.message_id] || {});\n  delete data.body; // never store email bodies\n  if (s.status === 'sent') return { message_id: n.message_id, status: 'notified', data, summary: n.summary };\n  return { message_id: n.message_id, status: 'failed', error: 'telegram: ' + (s.error || s.status || 'not delivered'), data, summary: n.summary };\n});\nreturn [{ json: { results } }];\n"
+      },
+      "id": "617702c5-239c-4094-ab41-ba066d9bc8fb",
+      "name": "Prepare results",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4560,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT aswan.gmail_complete($1::jsonb) AS r;",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify($json) }}"
+        }
+      },
+      "id": "e157b63d-1c3f-4389-a4f9-e5f0d6a99ab0",
+      "name": "Save results",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        4800,
+        0
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "AswanCredPg00001",
+          "name": "Aswan Postgres"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "const results = $input.all().map((it) => {\n  const j = it.json;\n  const data = j.parsed ? Object.assign({}, j.parsed) : {};\n  delete data.body;\n  return j.kind === 'skip'\n    ? { message_id: j.message_id, status: 'skipped', skip_reason: j.skip_reason, data }\n    : { message_id: j.message_id, status: 'failed', error: j.error || 'unknown' };\n});\nreturn [{ json: { results } }];\n"
+      },
+      "id": "ede9074d-6b86-43a8-a51b-0d93bdd2bd9d",
+      "name": "Prepare skipped/failed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        5040,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT aswan.gmail_complete($1::jsonb) AS r;",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify($json) }}"
+        }
+      },
+      "id": "670aecd9-a9d4-40fc-a06a-510d55f19b76",
+      "name": "Save skipped/failed",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        5280,
+        200
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "AswanCredPg00001",
+          "name": "Aswan Postgres"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "// ---- bundled from src/ by scripts/build-workflows.js (do not edit here; edit src/ and rebuild)\nconst __defs = {};\nconst __cache = {};\nfunction __aswan(id) {\n  if (__cache[id]) return __cache[id].exports;\n  const module = { exports: {} };\n  __cache[id] = module;\n  __defs[id](module, module.exports);\n  return module.exports;\n}\n__defs[\"gmail/history\"] = function (module, exports) {\n/** Helpers for the Gmail History API and messages.list based backfill/reconciliation. */\n\nfunction bigger(a, b) {\n  if (a === null || a === undefined) return b;\n  if (b === null || b === undefined) return a;\n  try { return BigInt(a) >= BigInt(b) ? String(a) : String(b); } catch (e) { return String(a); }\n}\n\n/**\n * Collect message ids added since the cursor across all pages of users.history.list.\n * Returns ids in arrival order (deduplicated) and the newest mailbox historyId.\n */\nfunction extractAddedMessages(pages) {\n  const seen = new Set();\n  const ids = [];\n  let historyId = null;\n  for (const page of pages || []) {\n    if (!page) continue;\n    historyId = bigger(historyId, page.historyId);\n    for (const h of page.history || []) {\n      for (const added of h.messagesAdded || []) {\n        const m = added && added.message;\n        if (!m || !m.id || seen.has(m.id)) continue;\n        const labels = m.labelIds || [];\n        // Skip drafts and owner-sent mail early; final filtering happens after fetch.\n        if (labels.includes('DRAFT')) continue;\n        if (labels.includes('SENT') && !labels.includes('INBOX')) continue;\n        seen.add(m.id);\n        ids.push(m.id);\n      }\n    }\n  }\n  return { messageIds: ids, historyId };\n}\n\n/** Collect ids from paginated users.messages.list responses. */\nfunction extractListedMessages(pages) {\n  const seen = new Set();\n  const ids = [];\n  for (const page of pages || []) {\n    for (const m of (page && page.messages) || []) {\n      if (m && m.id && !seen.has(m.id)) {\n        seen.add(m.id);\n        ids.push(m.id);\n      }\n    }\n  }\n  // messages.list returns newest first; notify oldest first.\n  return ids.reverse();\n}\n\n/** Gmail search query for messages received after `sinceEpochSeconds`. */\nfunction buildListQuery(sinceEpochSeconds, cfg) {\n  const parts = [`after:${Math.floor(Number(sinceEpochSeconds))}`, '-in:sent', '-in:drafts', '-in:chats'];\n  if (cfg && cfg.include_spam) parts.push('in:anywhere');\n  return parts.join(' ');\n}\n\n/** Classify a Gmail API error response for the history call. */\nfunction classifyHistoryError(statusCode, body) {\n  const code = Number(statusCode);\n  const reason = JSON.stringify(body || {}).toLowerCase();\n  if (code === 404) return 'history_expired';\n  if (code === 401 || reason.includes('invalid_grant') || reason.includes('unauthenticated')\n    || reason.includes('insufficient authentication scopes') || reason.includes('access_token_scope_insufficient')) return 'auth';\n  if (code === 429 || reason.includes('ratelimitexceeded') || reason.includes('userratelimitexceeded')) return 'rate_limit';\n  if (code === 403) return 'forbidden';\n  if (code >= 500) return 'server';\n  return 'unknown';\n}\n\nmodule.exports = { extractAddedMessages, extractListedMessages, buildListQuery, classifyHistoryError, bigger };\n\n};\n// ---- end of bundle\n\nconst history = __aswan('gmail/history');\nconst j = $input.first().json || {};\nconst txt = JSON.stringify(j.error || j);\nconst m = txt.match(/\\b(4\\d\\d|5\\d\\d)\\b/);\nconst kind = history.classifyHistoryError(m ? Number(m[1]) : 0, txt);\nreturn [{ json: { kind, expired: kind === 'history_expired', message: 'Gmail history request failed (' + kind + '): ' + txt.slice(0, 600), mode: 'recover_gmail' } }];\n"
+      },
+      "id": "93f56041-350d-4c10-abb3-aad0f8112103",
+      "name": "Describe history error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        5520,
+        600
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "a8ec8d4c-9f2a-4448-ae53-5c40f0552a37",
+              "leftValue": "={{ $json.expired }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "7c77ca89-7b5d-46cb-aa63-e65126b2e57f",
+      "name": "History expired?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        5760,
+        600
+      ]
+    },
+    {
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "AswanWF08InitSy0"
+        },
+        "mode": "once",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "id": "7151af35-6592-4e95-a18b-4fcfe87c797c",
+      "name": "Recover Gmail (08)",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        6000,
+        600
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT aswan.cursor_error('gmail_history_id', $1);",
+        "options": {
+          "queryReplacement": "={{ $json.message }}"
+        }
+      },
+      "id": "24820b72-f9bf-4975-a202-2e3330b4a16a",
+      "name": "Record cursor error",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        6240,
+        800
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "AswanCredPg00001",
+          "name": "Aswan Postgres"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "throw new Error($('Describe history error').first().json.message);\n"
+      },
+      "id": "53c75f26-b2c6-4863-aa8c-2e2d87a9503b",
+      "name": "Fail run",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        6480,
+        800
+      ]
+    }
+  ],
+  "connections": {
+    "Every minute": {
+      "main": [
+        [
+          {
+            "node": "Load context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load context": {
+      "main": [
+        [
+          {
+            "node": "Initialized?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run now": {
+      "main": [
+        [
+          {
+            "node": "Load context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Initialized?": {
+      "main": [
+        [
+          {
+            "node": "Fetch Gmail history",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Request initial sync",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Request initial sync": {
+      "main": [
+        [
+          {
+            "node": "Run initial sync (08)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Gmail history": {
+      "main": [
+        [
+          {
+            "node": "Extract new message ids",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Describe history error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract new message ids": {
+      "main": [
+        [
+          {
+            "node": "Queue messages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Queue messages": {
+      "main": [
+        [
+          {
+            "node": "Claim batch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim batch": {
+      "main": [
+        [
+          {
+            "node": "Split claimed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split claimed": {
+      "main": [
+        [
+          {
+            "node": "Get message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get message": {
+      "main": [
+        [
+          {
+            "node": "Parse messages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse messages": {
+      "main": [
+        [
+          {
+            "node": "Notify?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify?": {
+      "main": [
+        [
+          {
+            "node": "Summarize with AI (03)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prepare skipped/failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Summarize with AI (03)": {
+      "main": [
+        [
+          {
+            "node": "Build notifications",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build notifications": {
+      "main": [
+        [
+          {
+            "node": "Send to Telegram (04)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send to Telegram (04)": {
+      "main": [
+        [
+          {
+            "node": "Delivery status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Delivery status": {
+      "main": [
+        [
+          {
+            "node": "Prepare results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare results": {
+      "main": [
+        [
+          {
+            "node": "Save results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare skipped/failed": {
+      "main": [
+        [
+          {
+            "node": "Save skipped/failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Describe history error": {
+      "main": [
+        [
+          {
+            "node": "History expired?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "History expired?": {
+      "main": [
+        [
+          {
+            "node": "Recover Gmail (08)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record cursor error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record cursor error": {
+      "main": [
+        [
+          {
+            "node": "Fail run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Africa/Cairo",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "errorWorkflow": "AswanWF06ErrRec0"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "tags": []
+}

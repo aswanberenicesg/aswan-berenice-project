@@ -1,0 +1,378 @@
+{
+  "id": "AswanWF06ErrRec0",
+  "name": "06 - Error Monitoring and Recovery",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 06 - Error Monitoring and Recovery\nError workflow for 01-05, 07, 08: every failed execution is stored in workflow_errors and the owner gets an\nArabic alert (throttled per error type). Every 5 minutes: health check (stale monitors, stuck queues) and\nre-dispatch of failed Telegram notifications whose backoff has elapsed.\nGmail messages / Drive events that failed are retried automatically by 01/02 (they stay queued).",
+        "width": 620,
+        "height": 200,
+        "color": 7
+      },
+      "id": "4a5e9a0c-f255-43be-a084-16154c500240",
+      "name": "About",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -400
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "a4b287f5-20a2-48da-a1a3-552756cfb1fc",
+      "name": "On workflow error",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        240,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ---- bundled from src/ by scripts/build-workflows.js (do not edit here; edit src/ and rebuild)\nconst __defs = {};\nconst __cache = {};\nfunction __aswan(id) {\n  if (__cache[id]) return __cache[id].exports;\n  const module = { exports: {} };\n  __cache[id] = module;\n  __defs[id](module, module.exports);\n  return module.exports;\n}\n__defs[\"common/text\"] = function (module, exports) {\n/**\n * Text helpers shared by all modules. Pure JavaScript with no Node built-ins so the\n * same code runs inside n8n Code nodes (task runner sandbox) and in unit tests.\n */\n\nconst NAMED_ENTITIES = {\n  amp: '&', lt: '<', gt: '>', quot: '\"', apos: \"'\", nbsp: ' ', zwnj: '‌', zwj: '‍',\n  lrm: '‎', rlm: '‏', copy: '©', reg: '®', hellip: '…', mdash: '—', ndash: '–',\n  laquo: '«', raquo: '»', rsquo: '’', lsquo: '‘', rdquo: '”', ldquo: '“', bull: '•',\n  middot: '·', trade: '™', euro: '€', pound: '£', yen: '¥', times: '×', divide: '÷',\n};\n\nfunction decodeEntities(str) {\n  return String(str).replace(/&(#x[0-9a-f]+|#\\d+|[a-z][a-z0-9]*);/gi, (m, ent) => {\n    if (ent[0] === '#') {\n      const code = ent[1] === 'x' || ent[1] === 'X' ? parseInt(ent.slice(2), 16) : parseInt(ent.slice(1), 10);\n      if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) return m;\n      try { return String.fromCodePoint(code); } catch (e) { return m; }\n    }\n    const v = NAMED_ENTITIES[ent.toLowerCase()];\n    return v === undefined ? m : v;\n  });\n}\n\n/** Escape text for Telegram HTML parse mode (only &, <, > need escaping; quotes in attributes). */\nfunction escapeHtml(str) {\n  return String(str == null ? '' : str)\n    .replace(/&/g, '&amp;')\n    .replace(/</g, '&lt;')\n    .replace(/>/g, '&gt;')\n    .replace(/\"/g, '&quot;');\n}\n\nfunction normalizeWhitespace(str) {\n  return String(str == null ? '' : str)\n    .replace(/\\r\\n?/g, '\\n')\n    .replace(/[\\t\\f\\v ]+/g, ' ')\n    .replace(/[ ]+\\n/g, '\\n')\n    .replace(/\\n[ ]+/g, '\\n')\n    .replace(/[ ]{2,}/g, ' ')\n    .replace(/\\n{3,}/g, '\\n\\n')\n    .trim();\n}\n\n/** Convert an HTML email body into readable plain text. Never executes anything. */\nfunction htmlToText(html) {\n  let s = String(html == null ? '' : html);\n  s = s.replace(/<!--[\\s\\S]*?-->/g, ' ');\n  s = s.replace(/<(script|style|head|title|noscript|template)\\b[\\s\\S]*?<\\/\\1\\s*>/gi, ' ');\n  s = s.replace(/<br\\s*\\/?>/gi, '\\n');\n  s = s.replace(/<li\\b[^>]*>/gi, '\\n• ');\n  s = s.replace(/<\\/(p|div|tr|li|h[1-6]|table|blockquote|section|article|header|footer|ul|ol)\\s*>/gi, '\\n');\n  s = s.replace(/<(p|div|tr|h[1-6]|table|blockquote|hr)\\b[^>]*>/gi, '\\n');\n  s = s.replace(/<\\/t[dh]\\s*>/gi, ' ');\n  s = s.replace(/<[^>]+>/g, '');\n  s = decodeEntities(s);\n  return normalizeWhitespace(s);\n}\n\n/** Truncate by Unicode code points (safe for Arabic and emoji). */\nfunction truncate(str, max, suffix) {\n  const sfx = suffix === undefined ? '…' : suffix;\n  const chars = Array.from(String(str == null ? '' : str));\n  if (chars.length <= max) return chars.join('');\n  return chars.slice(0, Math.max(0, max - Array.from(sfx).length)).join('').trimEnd() + sfx;\n}\n\nconst B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';\nconst B64_LOOKUP = (() => {\n  const t = new Int16Array(256).fill(-1);\n  for (let i = 0; i < B64.length; i++) t[B64.charCodeAt(i)] = i;\n  t['-'.charCodeAt(0)] = 62;\n  t['_'.charCodeAt(0)] = 63;\n  return t;\n})();\n\n/** Decode standard or URL-safe base64 into a Uint8Array (pure JS). */\nfunction base64ToBytes(data) {\n  const clean = String(data || '').replace(/[^A-Za-z0-9+/\\-_]/g, '');\n  const out = new Uint8Array(Math.floor((clean.length * 3) / 4));\n  let buf = 0;\n  let bits = 0;\n  let n = 0;\n  for (let i = 0; i < clean.length; i++) {\n    const v = B64_LOOKUP[clean.charCodeAt(i)];\n    if (v < 0) continue;\n    buf = (buf << 6) | v;\n    bits += 6;\n    if (bits >= 8) {\n      bits -= 8;\n      out[n++] = (buf >> bits) & 0xff;\n    }\n  }\n  return out.subarray(0, n);\n}\n\nconst CHARSET_ALIASES = {\n  'utf8': 'utf-8', 'us-ascii': 'utf-8', 'ascii': 'utf-8', 'cp1256': 'windows-1256',\n  'arabic': 'iso-8859-6', 'latin1': 'iso-8859-1', 'cp1252': 'windows-1252',\n};\n\nfunction bytesToString(bytes, charset) {\n  let cs = String(charset || 'utf-8').trim().toLowerCase().replace(/^[\"']|[\"']$/g, '');\n  cs = CHARSET_ALIASES[cs] || cs;\n  try {\n    return new TextDecoder(cs, { fatal: false }).decode(bytes);\n  } catch (e) {\n    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);\n  }\n}\n\nfunction decodeQuotedPrintableWord(str) {\n  const bytes = [];\n  const s = str.replace(/_/g, ' ');\n  for (let i = 0; i < s.length; i++) {\n    if (s[i] === '=' && /^[0-9a-f]{2}$/i.test(s.substr(i + 1, 2))) {\n      bytes.push(parseInt(s.substr(i + 1, 2), 16));\n      i += 2;\n    } else {\n      bytes.push(s.charCodeAt(i) & 0xff);\n    }\n  }\n  return new Uint8Array(bytes);\n}\n\n/** Decode RFC 2047 encoded words (=?utf-8?B?...?=) that may appear in headers. */\nfunction decodeMimeWords(str) {\n  if (!str || str.indexOf('=?') === -1) return str || '';\n  return String(str)\n    .replace(/\\?=\\s+=\\?/g, '?==?')\n    .replace(/=\\?([^?]+)\\?([bqBQ])\\?([^?]*)\\?=/g, (m, cs, enc, text) => {\n      const bytes = enc.toUpperCase() === 'B' ? base64ToBytes(text) : decodeQuotedPrintableWord(text);\n      return bytesToString(bytes, cs.split('*')[0]);\n    });\n}\n\n/** Rough language detection: 'ar' when Arabic letters dominate, else 'en'. */\nfunction detectLanguage(str) {\n  const s = String(str || '');\n  const arabic = (s.match(/[؀-ۿݐ-ݿࢠ-ࣿ]/g) || []).length;\n  const latin = (s.match(/[A-Za-z]/g) || []).length;\n  if (arabic === 0 && latin === 0) return 'unknown';\n  return arabic >= latin ? 'ar' : 'en';\n}\n\nmodule.exports = {\n  decodeEntities,\n  escapeHtml,\n  normalizeWhitespace,\n  htmlToText,\n  truncate,\n  base64ToBytes,\n  bytesToString,\n  decodeMimeWords,\n  detectLanguage,\n};\n\n};\n__defs[\"common/errors\"] = function (module, exports) {\n/** Error normalization and plain-Arabic explanations for owner alerts. */\n\nconst text = __aswan(\"common/text\");\n\nconst RULES = [\n  { re: /invalid_grant|token has been expired or revoked|unauthenticated|invalid authentication credentials|googleapis[^]*\\b401\\b|google[^]*\\b(401|unauthorized)\\b/i, service: 'google',\n    severity: 'critical', ar: 'انتهت صلاحية تفويض Google أو تم إلغاؤه. افتح n8n وأعد ربط بيانات اعتماد Google (Sign in with Google).' },\n  { re: /insufficient authentication scopes|ACCESS_TOKEN_SCOPE_INSUFFICIENT|insufficientPermissions/i, service: 'google',\n    severity: 'critical', ar: 'صلاحيات تفويض Google غير كافية (ربما أُلغي الوصول إلى Gmail أو Drive). أعد ربط بيانات اعتماد Google في n8n ووافق على جميع الصلاحيات.' },\n  { re: /insufficient_quota|billing/i, service: 'openai', severity: 'warning',\n    ar: 'رصيد OpenAI غير كافٍ. سيتم إرسال الإشعارات بدون ملخص ذكي حتى يتم شحن الرصيد.' },\n  { re: /openai.*(401|invalid_api_key)|incorrect api key/i, service: 'openai', severity: 'warning',\n    ar: 'مفتاح OpenAI غير صالح. سيتم إرسال الإشعارات بدون ملخص ذكي.' },\n  { re: /bot was blocked|chat not found|bot can't initiate|forbidden: bot/i, service: 'telegram', severity: 'critical',\n    ar: 'تعذر الإرسال إلى Telegram: تأكد من أنك بدأت محادثة مع البوت (/start) ومن صحة معرّف المالك.' },\n  { re: /telegram.*(401|unauthorized)|not found.*bot/i, service: 'telegram', severity: 'critical',\n    ar: 'رمز بوت Telegram غير صالح. حدّث بيانات اعتماد Telegram في n8n.' },\n  { re: /429|rate ?limit|quota exceeded|too many requests/i, service: 'api', severity: 'warning',\n    ar: 'تم تجاوز حد الطلبات المسموح به مؤقتًا. سيعيد النظام المحاولة تلقائيًا.' },\n  { re: /password authentication failed|database|relation .* does not exist|ECONNREFUSED.*5432|postgres/i, service: 'database',\n    severity: 'critical', ar: 'مشكلة في الاتصال بقاعدة البيانات. تحقق من تشغيل حاوية PostgreSQL.' },\n  { re: /ETIMEDOUT|ECONNRESET|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|socket hang up|network|timeout/i, service: 'network',\n    severity: 'warning', ar: 'انقطاع مؤقت في الشبكة. سيعيد النظام المحاولة تلقائيًا ولن تُفقد الأحداث.' },\n  { re: /history_expired|historyId|404/i, service: 'gmail', severity: 'warning',\n    ar: 'نقطة متابعة Gmail قديمة جدًا. يجري النظام استرجاعًا تلقائيًا للرسائل الفائتة.' },\n  { re: /pageToken|invalid page token|410/i, service: 'drive', severity: 'warning',\n    ar: 'رمز متابعة Google Drive غير صالح. يجري النظام مزامنة استرداد تلقائية.' },\n  { re: /5\\d\\d|backend error|internal error|service unavailable/i, service: 'api', severity: 'warning',\n    ar: 'خطأ مؤقت من الخدمة الخارجية. سيعيد النظام المحاولة تلقائيًا.' },\n];\n\nfunction explain(message) {\n  const m = String(message || '');\n  for (const r of RULES) {\n    if (r.re.test(m)) return { service: r.service, severity: r.severity, arabic: r.ar };\n  }\n  return { service: 'workflow', severity: 'error', arabic: 'حدث خطأ غير متوقع أثناء تنفيذ سير العمل. سيتم تسجيله وإعادة المحاولة عند الإمكان.' };\n}\n\n/** Remove anything that looks like a secret before storing or sending an error. */\nfunction redact(str) {\n  return String(str || '')\n    .replace(/bot\\d+:[A-Za-z0-9_-]{20,}/g, 'bot<redacted>')\n    .replace(/\\b\\d{6,}:[A-Za-z0-9_-]{30,}\\b/g, '<redacted-token>')\n    .replace(/sk-[A-Za-z0-9_-]{16,}/g, 'sk-<redacted>')\n    .replace(/(Bearer\\s+)[A-Za-z0-9._~+/=-]{10,}/gi, '$1<redacted>')\n    .replace(/(access_token|refresh_token|client_secret|password|api_key)([\"'=:\\s]+)[^\"'&\\s,}]+/gi, '$1$2<redacted>')\n    .replace(/ya29\\.[A-Za-z0-9._-]+/g, 'ya29.<redacted>');\n}\n\n/** Normalize the payload of n8n's Error Trigger node. */\nfunction fromErrorTrigger(payload) {\n  const p = payload || {};\n  const exec = p.execution || {};\n  const err = exec.error || p.trigger && p.trigger.error || {};\n  const wf = p.workflow || {};\n  const message = redact(err.message || err.description || 'Unknown error');\n  const node = exec.lastNodeExecuted || (err.node && err.node.name) || null;\n  const ex = explain(`${message} ${err.description || ''} ${err.httpCode || ''}`);\n  return {\n    workflow_id: wf.id || null,\n    workflow_name: wf.name || 'غير معروف',\n    node_name: node,\n    execution_id: exec.id != null ? String(exec.id) : null,\n    execution_url: exec.url || null,\n    message: text.truncate(message, 1000),\n    service: ex.service,\n    severity: ex.severity,\n    arabic: ex.arabic,\n    fingerprint: `${wf.id || 'wf'}:${node || 'node'}:${ex.service}`,\n  };\n}\n\nmodule.exports = { explain, redact, fromErrorTrigger };\n\n};\n// ---- end of bundle\n\nconst errors = __aswan('common/errors');\nreturn [{ json: errors.fromErrorTrigger($input.first().json) }];\n"
+      },
+      "id": "5482fb9f-f68e-4e42-af80-12d4ad3b82b7",
+      "name": "Describe error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT aswan.log_error($1::jsonb) AS r, aswan.get_config() AS cfg;",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify($json) }}"
+        }
+      },
+      "id": "1e7ff96b-8647-4a27-ab95-1a360b103ef1",
+      "name": "Log error",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        720,
+        0
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "AswanCredPg00001",
+          "name": "Aswan Postgres"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "// ---- bundled from src/ by scripts/build-workflows.js (do not edit here; edit src/ and rebuild)\nconst __defs = {};\nconst __cache = {};\nfunction __aswan(id) {\n  if (__cache[id]) return __cache[id].exports;\n  const module = { exports: {} };\n  __cache[id] = module;\n  __defs[id](module, module.exports);\n  return module.exports;\n}\n__defs[\"common/text\"] = function (module, exports) {\n/**\n * Text helpers shared by all modules. Pure JavaScript with no Node built-ins so the\n * same code runs inside n8n Code nodes (task runner sandbox) and in unit tests.\n */\n\nconst NAMED_ENTITIES = {\n  amp: '&', lt: '<', gt: '>', quot: '\"', apos: \"'\", nbsp: ' ', zwnj: '‌', zwj: '‍',\n  lrm: '‎', rlm: '‏', copy: '©', reg: '®', hellip: '…', mdash: '—', ndash: '–',\n  laquo: '«', raquo: '»', rsquo: '’', lsquo: '‘', rdquo: '”', ldquo: '“', bull: '•',\n  middot: '·', trade: '™', euro: '€', pound: '£', yen: '¥', times: '×', divide: '÷',\n};\n\nfunction decodeEntities(str) {\n  return String(str).replace(/&(#x[0-9a-f]+|#\\d+|[a-z][a-z0-9]*);/gi, (m, ent) => {\n    if (ent[0] === '#') {\n      const code = ent[1] === 'x' || ent[1] === 'X' ? parseInt(ent.slice(2), 16) : parseInt(ent.slice(1), 10);\n      if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) return m;\n      try { return String.fromCodePoint(code); } catch (e) { return m; }\n    }\n    const v = NAMED_ENTITIES[ent.toLowerCase()];\n    return v === undefined ? m : v;\n  });\n}\n\n/** Escape text for Telegram HTML parse mode (only &, <, > need escaping; quotes in attributes). */\nfunction escapeHtml(str) {\n  return String(str == null ? '' : str)\n    .replace(/&/g, '&amp;')\n    .replace(/</g, '&lt;')\n    .replace(/>/g, '&gt;')\n    .replace(/\"/g, '&quot;');\n}\n\nfunction normalizeWhitespace(str) {\n  return String(str == null ? '' : str)\n    .replace(/\\r\\n?/g, '\\n')\n    .replace(/[\\t\\f\\v ]+/g, ' ')\n    .replace(/[ ]+\\n/g, '\\n')\n    .replace(/\\n[ ]+/g, '\\n')\n    .replace(/[ ]{2,}/g, ' ')\n    .replace(/\\n{3,}/g, '\\n\\n')\n    .trim();\n}\n\n/** Convert an HTML email body into readable plain text. Never executes anything. */\nfunction htmlToText(html) {\n  let s = String(html == null ? '' : html);\n  s = s.replace(/<!--[\\s\\S]*?-->/g, ' ');\n  s = s.replace(/<(script|style|head|title|noscript|template)\\b[\\s\\S]*?<\\/\\1\\s*>/gi, ' ');\n  s = s.replace(/<br\\s*\\/?>/gi, '\\n');\n  s = s.replace(/<li\\b[^>]*>/gi, '\\n• ');\n  s = s.replace(/<\\/(p|div|tr|li|h[1-6]|table|blockquote|section|article|header|footer|ul|ol)\\s*>/gi, '\\n');\n  s = s.replace(/<(p|div|tr|h[1-6]|table|blockquote|hr)\\b[^>]*>/gi, '\\n');\n  s = s.replace(/<\\/t[dh]\\s*>/gi, ' ');\n  s = s.replace(/<[^>]+>/g, '');\n  s = decodeEntities(s);\n  return normalizeWhitespace(s);\n}\n\n/** Truncate by Unicode code points (safe for Arabic and emoji). */\nfunction truncate(str, max, suffix) {\n  const sfx = suffix === undefined ? '…' : suffix;\n  const chars = Array.from(String(str == null ? '' : str));\n  if (chars.length <= max) return chars.join('');\n  return chars.slice(0, Math.max(0, max - Array.from(sfx).length)).join('').trimEnd() + sfx;\n}\n\nconst B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';\nconst B64_LOOKUP = (() => {\n  const t = new Int16Array(256).fill(-1);\n  for (let i = 0; i < B64.length; i++) t[B64.charCodeAt(i)] = i;\n  t['-'.charCodeAt(0)] = 62;\n  t['_'.charCodeAt(0)] = 63;\n  return t;\n})();\n\n/** Decode standard or URL-safe base64 into a Uint8Array (pure JS). */\nfunction base64ToBytes(data) {\n  const clean = String(data || '').replace(/[^A-Za-z0-9+/\\-_]/g, '');\n  const out = new Uint8Array(Math.floor((clean.length * 3) / 4));\n  let buf = 0;\n  let bits = 0;\n  let n = 0;\n  for (let i = 0; i < clean.length; i++) {\n    const v = B64_LOOKUP[clean.charCodeAt(i)];\n    if (v < 0) continue;\n    buf = (buf << 6) | v;\n    bits += 6;\n    if (bits >= 8) {\n      bits -= 8;\n      out[n++] = (buf >> bits) & 0xff;\n    }\n  }\n  return out.subarray(0, n);\n}\n\nconst CHARSET_ALIASES = {\n  'utf8': 'utf-8', 'us-ascii': 'utf-8', 'ascii': 'utf-8', 'cp1256': 'windows-1256',\n  'arabic': 'iso-8859-6', 'latin1': 'iso-8859-1', 'cp1252': 'windows-1252',\n};\n\nfunction bytesToString(bytes, charset) {\n  let cs = String(charset || 'utf-8').trim().toLowerCase().replace(/^[\"']|[\"']$/g, '');\n  cs = CHARSET_ALIASES[cs] || cs;\n  try {\n    return new TextDecoder(cs, { fatal: false }).decode(bytes);\n  } catch (e) {\n    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);\n  }\n}\n\nfunction decodeQuotedPrintableWord(str) {\n  const bytes = [];\n  const s = str.replace(/_/g, ' ');\n  for (let i = 0; i < s.length; i++) {\n    if (s[i] === '=' && /^[0-9a-f]{2}$/i.test(s.substr(i + 1, 2))) {\n      bytes.push(parseInt(s.substr(i + 1, 2), 16));\n      i += 2;\n    } else {\n      bytes.push(s.charCodeAt(i) & 0xff);\n    }\n  }\n  return new Uint8Array(bytes);\n}\n\n/** Decode RFC 2047 encoded words (=?utf-8?B?...?=) that may appear in headers. */\nfunction decodeMimeWords(str) {\n  if (!str || str.indexOf('=?') === -1) return str || '';\n  return String(str)\n    .replace(/\\?=\\s+=\\?/g, '?==?')\n    .replace(/=\\?([^?]+)\\?([bqBQ])\\?([^?]*)\\?=/g, (m, cs, enc, text) => {\n      const bytes = enc.toUpperCase() === 'B' ? base64ToBytes(text) : decodeQuotedPrintableWord(text);\n      return bytesToString(bytes, cs.split('*')[0]);\n    });\n}\n\n/** Rough language detection: 'ar' when Arabic letters dominate, else 'en'. */\nfunction detectLanguage(str) {\n  const s = String(str || '');\n  const arabic = (s.match(/[؀-ۿݐ-ݿࢠ-ࣿ]/g) || []).length;\n  const latin = (s.match(/[A-Za-z]/g) || []).length;\n  if (arabic === 0 && latin === 0) return 'unknown';\n  return arabic >= latin ? 'ar' : 'en';\n}\n\nmodule.exports = {\n  decodeEntities,\n  escapeHtml,\n  normalizeWhitespace,\n  htmlToText,\n  truncate,\n  base64ToBytes,\n  bytesToString,\n  decodeMimeWords,\n  detectLanguage,\n};\n\n};\n__defs[\"common/time\"] = function (module, exports) {\n/** Date/time helpers. Default timezone Africa/Cairo, Arabic month/day names, Latin digits. */\n\nconst DEFAULT_TZ = 'Africa/Cairo';\nconst AR_LOCALE = 'ar-EG-u-nu-latn';\n\nfunction toDate(value) {\n  if (value instanceof Date) return value;\n  if (value === null || value === undefined || value === '') return null;\n  if (typeof value === 'number' || /^\\d+$/.test(String(value))) {\n    const n = Number(value);\n    // Gmail internalDate is epoch milliseconds; treat 10-digit values as seconds.\n    return new Date(n < 1e11 ? n * 1000 : n);\n  }\n  const d = new Date(value);\n  return Number.isNaN(d.getTime()) ? null : d;\n}\n\n/** e.g. \"الثلاثاء، 1 ديسمبر 2026، 9:05 م\" */\nfunction formatDateTime(value, tz) {\n  const d = toDate(value);\n  if (!d) return 'غير معروف';\n  return new Intl.DateTimeFormat(AR_LOCALE, {\n    timeZone: tz || DEFAULT_TZ,\n    weekday: 'long', year: 'numeric', month: 'long', day: 'numeric',\n    hour: 'numeric', minute: '2-digit', hour12: true,\n  }).format(d);\n}\n\nfunction formatDate(value, tz) {\n  const d = toDate(value);\n  if (!d) return 'غير معروف';\n  return new Intl.DateTimeFormat(AR_LOCALE, {\n    timeZone: tz || DEFAULT_TZ, year: 'numeric', month: 'long', day: 'numeric',\n  }).format(d);\n}\n\nfunction formatTime(value, tz) {\n  const d = toDate(value);\n  if (!d) return '';\n  return new Intl.DateTimeFormat(AR_LOCALE, {\n    timeZone: tz || DEFAULT_TZ, hour: 'numeric', minute: '2-digit', hour12: true,\n  }).format(d);\n}\n\n/** Wall-clock parts in the given timezone. */\nfunction zonedParts(value, tz) {\n  const d = toDate(value) || new Date();\n  const parts = new Intl.DateTimeFormat('en-GB', {\n    timeZone: tz || DEFAULT_TZ, year: 'numeric', month: '2-digit', day: '2-digit',\n    hour: '2-digit', minute: '2-digit', hourCycle: 'h23',\n  }).formatToParts(d);\n  const get = (t) => Number(parts.find((p) => p.type === t).value);\n  return { year: get('year'), month: get('month'), day: get('day'), hour: get('hour'), minute: get('minute') };\n}\n\n/** 'YYYY-MM-DD' of the date in the given timezone. */\nfunction dateKey(value, tz) {\n  const p = zonedParts(value, tz);\n  return `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`;\n}\n\nmodule.exports = { DEFAULT_TZ, toDate, formatDateTime, formatDate, formatTime, zonedParts, dateKey };\n\n};\n__defs[\"notifications/system\"] = function (module, exports) {\n/** System alerts (errors, health) and daily-summary scheduling decisions. */\n\nconst text = __aswan(\"common/text\");\nconst time = __aswan(\"common/time\");\n\nconst esc = text.escapeHtml;\n\nconst SEVERITY_ICON = { critical: '🚨', error: '⚠️', warning: '⚠️' };\n\n/** Arabic alert for a workflow failure (input from errors.fromErrorTrigger). */\nfunction errorAlert(e, opts) {\n  const tz = (opts && opts.tz) || time.DEFAULT_TZ;\n  const lines = [\n    `${SEVERITY_ICON[e.severity] || '⚠️'} <b>تنبيه: ${e.severity === 'critical' ? 'خطأ حرج' : 'خطأ'} في النظام</b>`,\n    '',\n    `<b>الوصف:</b> ${esc(e.arabic)}`,\n    `<b>سير العمل:</b> ${esc(e.workflow_name || '')}`,\n  ];\n  if (e.node_name) lines.push(`<b>الخطوة:</b> ${esc(e.node_name)}`);\n  lines.push(`<b>التفاصيل التقنية:</b> <code>${esc(text.truncate(e.message || '', 300))}</code>`);\n  if (e.occurrences && e.occurrences > 1) lines.push(`<b>عدد التكرارات خلال فترة التنبيه:</b> ${e.occurrences}`);\n  lines.push('', `<b>الوقت:</b> ${esc(time.formatDateTime(new Date(), tz))}`);\n  return lines.join('\\n');\n}\n\n/** Arabic alert for health-check findings from aswan.health_check(). */\nfunction healthAlert(issues, opts) {\n  const tz = (opts && opts.tz) || time.DEFAULT_TZ;\n  const labels = {\n    gmail_stale: 'لم تنجح مراقبة Gmail منذ فترة طويلة.',\n    drive_stale: 'لم تنجح مراقبة Google Drive منذ فترة طويلة.',\n    gmail_backlog: 'توجد رسائل بريد متعثرة في المعالجة بعد عدة محاولات.',\n    drive_backlog: 'توجد أحداث Drive متعثرة في المعالجة بعد عدة محاولات.',\n    delivery_backlog: 'توجد إشعارات Telegram فشل إرسالها بعد عدة محاولات.',\n  };\n  const lines = ['🩺 <b>تنبيه من فحص سلامة النظام</b>', ''];\n  for (const i of issues) {\n    lines.push(`• ${esc(labels[i.code] || i.code)}${i.detail ? ` (${esc(String(i.detail))})` : ''}`);\n  }\n  lines.push('', 'ستستمر إعادة المحاولة تلقائيًا. استخدم /status لمتابعة الحالة.');\n  lines.push(`<b>الوقت:</b> ${esc(time.formatDateTime(new Date(), tz))}`);\n  return lines.join('\\n');\n}\n\n/**\n * Is the daily summary due? It is due once the configured local time has passed today;\n * the dispatcher's dedupe key (daily:<date>) guarantees at most one send per day, and a\n * VPS that was down at 21:00 still sends the summary when it comes back the same day.\n */\nfunction dailyDue(now, cfg) {\n  const tz = (cfg && cfg.timezone) || time.DEFAULT_TZ;\n  const hour = cfg && Number.isInteger(cfg.daily_summary_hour) ? cfg.daily_summary_hour : 21;\n  const minute = cfg && Number.isInteger(cfg.daily_summary_minute) ? cfg.daily_summary_minute : 0;\n  const p = time.zonedParts(now, tz);\n  const due = p.hour > hour || (p.hour === hour && p.minute >= minute);\n  return { due, day: time.dateKey(now, tz), timezone: tz };\n}\n\nmodule.exports = { errorAlert, healthAlert, dailyDue };\n\n};\n// ---- end of bundle\n\nconst sys = __aswan('notifications/system');\nconst r = $input.first().json.r || {};\nif (!r.should_alert || !r.chat_id) return [];\nconst e = Object.assign({}, $('Describe error').first().json, { occurrences: r.occurrences });\nreturn [{ json: { chat_id: r.chat_id, text: sys.errorAlert(e, { tz: $input.first().json.cfg.timezone }) } }];\n"
+      },
+      "id": "b4e1ffae-fb80-4ef3-a132-35b8e5b05f87",
+      "name": "Alert needed?",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "={{ $json.chat_id }}",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "disable_web_page_preview": true
+        }
+      },
+      "id": "3f0a63da-39e3-439b-a95d-11bd3b13b915",
+      "name": "Alert owner",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1200,
+        0
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "AswanCredTgram01",
+          "name": "Aswan Telegram Bot"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 5
+            }
+          ]
+        }
+      },
+      "id": "01efe027-c2bb-406b-a394-73a688acb9c6",
+      "name": "Every 5 minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        240,
+        400
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "ef1bfd39-818d-43f1-a8f7-d02643a69ac1",
+      "name": "Run now",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        240,
+        600
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT aswan.health_check() AS r, aswan.get_config() AS cfg;",
+        "options": {}
+      },
+      "id": "c49bb645-ba88-4dc8-aa91-49f82dca3768",
+      "name": "Health check",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        480,
+        400
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "AswanCredPg00001",
+          "name": "Aswan Postgres"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "// ---- bundled from src/ by scripts/build-workflows.js (do not edit here; edit src/ and rebuild)\nconst __defs = {};\nconst __cache = {};\nfunction __aswan(id) {\n  if (__cache[id]) return __cache[id].exports;\n  const module = { exports: {} };\n  __cache[id] = module;\n  __defs[id](module, module.exports);\n  return module.exports;\n}\n__defs[\"common/text\"] = function (module, exports) {\n/**\n * Text helpers shared by all modules. Pure JavaScript with no Node built-ins so the\n * same code runs inside n8n Code nodes (task runner sandbox) and in unit tests.\n */\n\nconst NAMED_ENTITIES = {\n  amp: '&', lt: '<', gt: '>', quot: '\"', apos: \"'\", nbsp: ' ', zwnj: '‌', zwj: '‍',\n  lrm: '‎', rlm: '‏', copy: '©', reg: '®', hellip: '…', mdash: '—', ndash: '–',\n  laquo: '«', raquo: '»', rsquo: '’', lsquo: '‘', rdquo: '”', ldquo: '“', bull: '•',\n  middot: '·', trade: '™', euro: '€', pound: '£', yen: '¥', times: '×', divide: '÷',\n};\n\nfunction decodeEntities(str) {\n  return String(str).replace(/&(#x[0-9a-f]+|#\\d+|[a-z][a-z0-9]*);/gi, (m, ent) => {\n    if (ent[0] === '#') {\n      const code = ent[1] === 'x' || ent[1] === 'X' ? parseInt(ent.slice(2), 16) : parseInt(ent.slice(1), 10);\n      if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) return m;\n      try { return String.fromCodePoint(code); } catch (e) { return m; }\n    }\n    const v = NAMED_ENTITIES[ent.toLowerCase()];\n    return v === undefined ? m : v;\n  });\n}\n\n/** Escape text for Telegram HTML parse mode (only &, <, > need escaping; quotes in attributes). */\nfunction escapeHtml(str) {\n  return String(str == null ? '' : str)\n    .replace(/&/g, '&amp;')\n    .replace(/</g, '&lt;')\n    .replace(/>/g, '&gt;')\n    .replace(/\"/g, '&quot;');\n}\n\nfunction normalizeWhitespace(str) {\n  return String(str == null ? '' : str)\n    .replace(/\\r\\n?/g, '\\n')\n    .replace(/[\\t\\f\\v ]+/g, ' ')\n    .replace(/[ ]+\\n/g, '\\n')\n    .replace(/\\n[ ]+/g, '\\n')\n    .replace(/[ ]{2,}/g, ' ')\n    .replace(/\\n{3,}/g, '\\n\\n')\n    .trim();\n}\n\n/** Convert an HTML email body into readable plain text. Never executes anything. */\nfunction htmlToText(html) {\n  let s = String(html == null ? '' : html);\n  s = s.replace(/<!--[\\s\\S]*?-->/g, ' ');\n  s = s.replace(/<(script|style|head|title|noscript|template)\\b[\\s\\S]*?<\\/\\1\\s*>/gi, ' ');\n  s = s.replace(/<br\\s*\\/?>/gi, '\\n');\n  s = s.replace(/<li\\b[^>]*>/gi, '\\n• ');\n  s = s.replace(/<\\/(p|div|tr|li|h[1-6]|table|blockquote|section|article|header|footer|ul|ol)\\s*>/gi, '\\n');\n  s = s.replace(/<(p|div|tr|h[1-6]|table|blockquote|hr)\\b[^>]*>/gi, '\\n');\n  s = s.replace(/<\\/t[dh]\\s*>/gi, ' ');\n  s = s.replace(/<[^>]+>/g, '');\n  s = decodeEntities(s);\n  return normalizeWhitespace(s);\n}\n\n/** Truncate by Unicode code points (safe for Arabic and emoji). */\nfunction truncate(str, max, suffix) {\n  const sfx = suffix === undefined ? '…' : suffix;\n  const chars = Array.from(String(str == null ? '' : str));\n  if (chars.length <= max) return chars.join('');\n  return chars.slice(0, Math.max(0, max - Array.from(sfx).length)).join('').trimEnd() + sfx;\n}\n\nconst B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';\nconst B64_LOOKUP = (() => {\n  const t = new Int16Array(256).fill(-1);\n  for (let i = 0; i < B64.length; i++) t[B64.charCodeAt(i)] = i;\n  t['-'.charCodeAt(0)] = 62;\n  t['_'.charCodeAt(0)] = 63;\n  return t;\n})();\n\n/** Decode standard or URL-safe base64 into a Uint8Array (pure JS). */\nfunction base64ToBytes(data) {\n  const clean = String(data || '').replace(/[^A-Za-z0-9+/\\-_]/g, '');\n  const out = new Uint8Array(Math.floor((clean.length * 3) / 4));\n  let buf = 0;\n  let bits = 0;\n  let n = 0;\n  for (let i = 0; i < clean.length; i++) {\n    const v = B64_LOOKUP[clean.charCodeAt(i)];\n    if (v < 0) continue;\n    buf = (buf << 6) | v;\n    bits += 6;\n    if (bits >= 8) {\n      bits -= 8;\n      out[n++] = (buf >> bits) & 0xff;\n    }\n  }\n  return out.subarray(0, n);\n}\n\nconst CHARSET_ALIASES = {\n  'utf8': 'utf-8', 'us-ascii': 'utf-8', 'ascii': 'utf-8', 'cp1256': 'windows-1256',\n  'arabic': 'iso-8859-6', 'latin1': 'iso-8859-1', 'cp1252': 'windows-1252',\n};\n\nfunction bytesToString(bytes, charset) {\n  let cs = String(charset || 'utf-8').trim().toLowerCase().replace(/^[\"']|[\"']$/g, '');\n  cs = CHARSET_ALIASES[cs] || cs;\n  try {\n    return new TextDecoder(cs, { fatal: false }).decode(bytes);\n  } catch (e) {\n    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);\n  }\n}\n\nfunction decodeQuotedPrintableWord(str) {\n  const bytes = [];\n  const s = str.replace(/_/g, ' ');\n  for (let i = 0; i < s.length; i++) {\n    if (s[i] === '=' && /^[0-9a-f]{2}$/i.test(s.substr(i + 1, 2))) {\n      bytes.push(parseInt(s.substr(i + 1, 2), 16));\n      i += 2;\n    } else {\n      bytes.push(s.charCodeAt(i) & 0xff);\n    }\n  }\n  return new Uint8Array(bytes);\n}\n\n/** Decode RFC 2047 encoded words (=?utf-8?B?...?=) that may appear in headers. */\nfunction decodeMimeWords(str) {\n  if (!str || str.indexOf('=?') === -1) return str || '';\n  return String(str)\n    .replace(/\\?=\\s+=\\?/g, '?==?')\n    .replace(/=\\?([^?]+)\\?([bqBQ])\\?([^?]*)\\?=/g, (m, cs, enc, text) => {\n      const bytes = enc.toUpperCase() === 'B' ? base64ToBytes(text) : decodeQuotedPrintableWord(text);\n      return bytesToString(bytes, cs.split('*')[0]);\n    });\n}\n\n/** Rough language detection: 'ar' when Arabic letters dominate, else 'en'. */\nfunction detectLanguage(str) {\n  const s = String(str || '');\n  const arabic = (s.match(/[؀-ۿݐ-ݿࢠ-ࣿ]/g) || []).length;\n  const latin = (s.match(/[A-Za-z]/g) || []).length;\n  if (arabic === 0 && latin === 0) return 'unknown';\n  return arabic >= latin ? 'ar' : 'en';\n}\n\nmodule.exports = {\n  decodeEntities,\n  escapeHtml,\n  normalizeWhitespace,\n  htmlToText,\n  truncate,\n  base64ToBytes,\n  bytesToString,\n  decodeMimeWords,\n  detectLanguage,\n};\n\n};\n__defs[\"common/time\"] = function (module, exports) {\n/** Date/time helpers. Default timezone Africa/Cairo, Arabic month/day names, Latin digits. */\n\nconst DEFAULT_TZ = 'Africa/Cairo';\nconst AR_LOCALE = 'ar-EG-u-nu-latn';\n\nfunction toDate(value) {\n  if (value instanceof Date) return value;\n  if (value === null || value === undefined || value === '') return null;\n  if (typeof value === 'number' || /^\\d+$/.test(String(value))) {\n    const n = Number(value);\n    // Gmail internalDate is epoch milliseconds; treat 10-digit values as seconds.\n    return new Date(n < 1e11 ? n * 1000 : n);\n  }\n  const d = new Date(value);\n  return Number.isNaN(d.getTime()) ? null : d;\n}\n\n/** e.g. \"الثلاثاء، 1 ديسمبر 2026، 9:05 م\" */\nfunction formatDateTime(value, tz) {\n  const d = toDate(value);\n  if (!d) return 'غير معروف';\n  return new Intl.DateTimeFormat(AR_LOCALE, {\n    timeZone: tz || DEFAULT_TZ,\n    weekday: 'long', year: 'numeric', month: 'long', day: 'numeric',\n    hour: 'numeric', minute: '2-digit', hour12: true,\n  }).format(d);\n}\n\nfunction formatDate(value, tz) {\n  const d = toDate(value);\n  if (!d) return 'غير معروف';\n  return new Intl.DateTimeFormat(AR_LOCALE, {\n    timeZone: tz || DEFAULT_TZ, year: 'numeric', month: 'long', day: 'numeric',\n  }).format(d);\n}\n\nfunction formatTime(value, tz) {\n  const d = toDate(value);\n  if (!d) return '';\n  return new Intl.DateTimeFormat(AR_LOCALE, {\n    timeZone: tz || DEFAULT_TZ, hour: 'numeric', minute: '2-digit', hour12: true,\n  }).format(d);\n}\n\n/** Wall-clock parts in the given timezone. */\nfunction zonedParts(value, tz) {\n  const d = toDate(value) || new Date();\n  const parts = new Intl.DateTimeFormat('en-GB', {\n    timeZone: tz || DEFAULT_TZ, year: 'numeric', month: '2-digit', day: '2-digit',\n    hour: '2-digit', minute: '2-digit', hourCycle: 'h23',\n  }).formatToParts(d);\n  const get = (t) => Number(parts.find((p) => p.type === t).value);\n  return { year: get('year'), month: get('month'), day: get('day'), hour: get('hour'), minute: get('minute') };\n}\n\n/** 'YYYY-MM-DD' of the date in the given timezone. */\nfunction dateKey(value, tz) {\n  const p = zonedParts(value, tz);\n  return `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`;\n}\n\nmodule.exports = { DEFAULT_TZ, toDate, formatDateTime, formatDate, formatTime, zonedParts, dateKey };\n\n};\n__defs[\"notifications/system\"] = function (module, exports) {\n/** System alerts (errors, health) and daily-summary scheduling decisions. */\n\nconst text = __aswan(\"common/text\");\nconst time = __aswan(\"common/time\");\n\nconst esc = text.escapeHtml;\n\nconst SEVERITY_ICON = { critical: '🚨', error: '⚠️', warning: '⚠️' };\n\n/** Arabic alert for a workflow failure (input from errors.fromErrorTrigger). */\nfunction errorAlert(e, opts) {\n  const tz = (opts && opts.tz) || time.DEFAULT_TZ;\n  const lines = [\n    `${SEVERITY_ICON[e.severity] || '⚠️'} <b>تنبيه: ${e.severity === 'critical' ? 'خطأ حرج' : 'خطأ'} في النظام</b>`,\n    '',\n    `<b>الوصف:</b> ${esc(e.arabic)}`,\n    `<b>سير العمل:</b> ${esc(e.workflow_name || '')}`,\n  ];\n  if (e.node_name) lines.push(`<b>الخطوة:</b> ${esc(e.node_name)}`);\n  lines.push(`<b>التفاصيل التقنية:</b> <code>${esc(text.truncate(e.message || '', 300))}</code>`);\n  if (e.occurrences && e.occurrences > 1) lines.push(`<b>عدد التكرارات خلال فترة التنبيه:</b> ${e.occurrences}`);\n  lines.push('', `<b>الوقت:</b> ${esc(time.formatDateTime(new Date(), tz))}`);\n  return lines.join('\\n');\n}\n\n/** Arabic alert for health-check findings from aswan.health_check(). */\nfunction healthAlert(issues, opts) {\n  const tz = (opts && opts.tz) || time.DEFAULT_TZ;\n  const labels = {\n    gmail_stale: 'لم تنجح مراقبة Gmail منذ فترة طويلة.',\n    drive_stale: 'لم تنجح مراقبة Google Drive منذ فترة طويلة.',\n    gmail_backlog: 'توجد رسائل بريد متعثرة في المعالجة بعد عدة محاولات.',\n    drive_backlog: 'توجد أحداث Drive متعثرة في المعالجة بعد عدة محاولات.',\n    delivery_backlog: 'توجد إشعارات Telegram فشل إرسالها بعد عدة محاولات.',\n  };\n  const lines = ['🩺 <b>تنبيه من فحص سلامة النظام</b>', ''];\n  for (const i of issues) {\n    lines.push(`• ${esc(labels[i.code] || i.code)}${i.detail ? ` (${esc(String(i.detail))})` : ''}`);\n  }\n  lines.push('', 'ستستمر إعادة المحاولة تلقائيًا. استخدم /status لمتابعة الحالة.');\n  lines.push(`<b>الوقت:</b> ${esc(time.formatDateTime(new Date(), tz))}`);\n  return lines.join('\\n');\n}\n\n/**\n * Is the daily summary due? It is due once the configured local time has passed today;\n * the dispatcher's dedupe key (daily:<date>) guarantees at most one send per day, and a\n * VPS that was down at 21:00 still sends the summary when it comes back the same day.\n */\nfunction dailyDue(now, cfg) {\n  const tz = (cfg && cfg.timezone) || time.DEFAULT_TZ;\n  const hour = cfg && Number.isInteger(cfg.daily_summary_hour) ? cfg.daily_summary_hour : 21;\n  const minute = cfg && Number.isInteger(cfg.daily_summary_minute) ? cfg.daily_summary_minute : 0;\n  const p = time.zonedParts(now, tz);\n  const due = p.hour > hour || (p.hour === hour && p.minute >= minute);\n  return { due, day: time.dateKey(now, tz), timezone: tz };\n}\n\nmodule.exports = { errorAlert, healthAlert, dailyDue };\n\n};\n// ---- end of bundle\n\nconst sys = __aswan('notifications/system');\nconst r = $input.first().json.r || {};\nif (!r.should_alert || !r.chat_id) return [];\nreturn [{ json: { chat_id: r.chat_id, text: sys.healthAlert(r.issues || [], { tz: $input.first().json.cfg.timezone }) } }];\n"
+      },
+      "id": "b1a1686a-b455-4953-aee6-55e5c2bc6799",
+      "name": "Health alert needed?",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT aswan.delivery_retry_candidates(20) AS r;",
+        "options": {}
+      },
+      "id": "bf5a81b5-97bf-43fd-a230-5c9db653eb76",
+      "name": "Failed notifications",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        480,
+        600
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "AswanCredPg00001",
+          "name": "Aswan Postgres"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "return ($input.first().json.r || []).map((d) => ({ json: d }));\n"
+      },
+      "id": "71112f2c-dd8d-4cf6-a794-305da30513e5",
+      "name": "Split retries",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        600
+      ]
+    },
+    {
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "AswanWF04Dispat0"
+        },
+        "mode": "once",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "id": "f62562c2-9ea2-446b-af76-c98e5b9a511a",
+      "name": "Re-send via 04",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        960,
+        600
+      ],
+      "alwaysOutputData": true
+    }
+  ],
+  "connections": {
+    "On workflow error": {
+      "main": [
+        [
+          {
+            "node": "Describe error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Describe error": {
+      "main": [
+        [
+          {
+            "node": "Log error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log error": {
+      "main": [
+        [
+          {
+            "node": "Alert needed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert needed?": {
+      "main": [
+        [
+          {
+            "node": "Alert owner",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Every 5 minutes": {
+      "main": [
+        [
+          {
+            "node": "Health check",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Failed notifications",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Health check": {
+      "main": [
+        [
+          {
+            "node": "Health alert needed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Health alert needed?": {
+      "main": [
+        [
+          {
+            "node": "Alert owner",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run now": {
+      "main": [
+        [
+          {
+            "node": "Health check",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Failed notifications",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Failed notifications": {
+      "main": [
+        [
+          {
+            "node": "Split retries",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split retries": {
+      "main": [
+        [
+          {
+            "node": "Re-send via 04",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Africa/Cairo",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "tags": []
+}

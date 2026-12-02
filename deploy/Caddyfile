@@ -1,0 +1,36 @@
+# HTTPS reverse proxy for n8n with automatic Let's Encrypt certificates.
+# - /webhook/* is public (Telegram must reach the bot webhook; n8n verifies Telegram's secret token).
+# - Everything else (editor, REST API, OAuth callback) requires HTTP basic auth in front of n8n's own login.
+{
+	email {$ACME_EMAIL}
+}
+
+{$N8N_DOMAIN} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	@webhook path /webhook/*
+	handle @webhook {
+		reverse_proxy n8n:5678
+	}
+
+	# Test webhooks and the health endpoint are never exposed publicly.
+	@blocked path /webhook-test/* /webhook-waiting/* /healthz /metrics*
+	handle @blocked {
+		respond 404
+	}
+
+	handle {
+		basic_auth {
+			{$ADMIN_BASIC_AUTH_USER} {$ADMIN_BASIC_AUTH_HASH}
+		}
+		reverse_proxy n8n:5678
+	}
+}

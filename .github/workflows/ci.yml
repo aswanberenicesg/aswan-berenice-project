@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: Unit, workflow and database tests
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17.12-alpine
+        env:
+          POSTGRES_USER: admin
+          POSTGRES_PASSWORD: admin-ci-password
+          POSTGRES_DB: postgres
+          N8N_DB_PASSWORD: n8n-ci-password
+          ASWAN_DB_PASSWORD: app-ci-password
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U admin" --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # full history for the secret scan
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run check:workflows
+      - run: npm test
+      - name: No compiled Python artifacts tracked
+        run: |
+          if git ls-files | grep -E '(^|/)__pycache__/|\.py[cod]$'; then
+            echo "Compiled Python artifacts are tracked; remove them (they are in .gitignore)." >&2
+            exit 1
+          fi
+      - name: Secret scan (tracked files + full history of all refs)
+        env:
+          SECRET_SCAN_LIST_REFS: '1'
+        run: |
+          git rev-list --all --count
+          npm run scan:secrets
+      - name: Create databases and roles
+        env:
+          PGPASSWORD: admin-ci-password
+        run: |
+          psql -h 127.0.0.1 -U admin -d postgres -c "CREATE ROLE aswan_app LOGIN PASSWORD 'app-ci-password'" -c "CREATE DATABASE aswan"
+          psql -h 127.0.0.1 -U admin -d postgres -c "GRANT CONNECT ON DATABASE aswan TO aswan_app"
+      - name: Apply migrations
+        env:
+          PGHOST: 127.0.0.1
+          PGUSER: admin
+          PGPASSWORD: admin-ci-password
+          PGDATABASE: aswan
+          MIGRATIONS_DIR: database/migrations
+        run: sh scripts/migrate.sh
+      - name: Database tests
+        env:
+          TEST_DATABASE_URL: postgres://aswan_app:app-ci-password@127.0.0.1:5432/aswan
+          TEST_ADMIN_DATABASE_URL: postgres://admin:admin-ci-password@127.0.0.1:5432/aswan
+        run: npm run test:db
+
+  e2e:
+    name: End-to-end (real n8n + PostgreSQL, mocked Google/Gemini/OpenAI/Telegram)
+    runs-on: ubuntu-24.04
+    needs: unit
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: bash tests/e2e/run.sh
