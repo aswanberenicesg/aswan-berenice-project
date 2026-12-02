@@ -62,7 +62,7 @@ jobs:
         run: npm run test:db
 
   e2e:
-    name: End-to-end (real n8n + PostgreSQL, mocked Google/OpenAI/Telegram)
+    name: End-to-end (real n8n + PostgreSQL, mocked Google/Gemini/OpenAI/Telegram)
     runs-on: ubuntu-24.04
     needs: unit
     timeout-minutes: 40

@@ -58,7 +58,7 @@ The earlier report said "2 commits" (the local clone when that text was written)
 
 * CI checks out with **`fetch-depth: 0`** (`.github/workflows/ci.yml`), and the scanner walks **`git rev-list --all`**, so every branch, tag and remote ref fetched is included.
 * CI run 46760989906 (commit d8d88e5): **3 refs** (`origin/claude/project-thread-yshfaa`, `origin/main`, `refs/pull/1/merge`), **6 commits** (5 on the branch plus GitHub's PR merge commit). No secrets found.
-* Final CI run for this change: FINAL_CI_SCAN.
+* CI run 46783467984 (commit 5c7791a, the provider change): **3 refs** (same three), **7 commits** (6 on the branch plus the PR merge commit), 69 tracked files, 142 unique blobs. No secrets found. Each later push adds its commits, and every CI log prints the exact refs and count it scanned.
 * A regression test builds a repository with a secret only on a side branch and another only behind a tag, and checks that a full run reports 3 refs, 3 commits and both findings.
 * Every rule in `RULES` has a regression test with 5 random samples each (Telegram, OpenAI, Google OAuth client secret, Google API key, Google access token, Google refresh token, Google client id, private key, GitHub, AWS, Slack, bcrypt, PostgreSQL URL, secret assignments) that checks detection, the reported line, and that the printed output is masked and contains no recognisable part of the secret. A guard test fails if a rule is added without a case.
 * Gemini: `GEMINI_API_KEY=` assignments are now a scanned variable, and Gemini keys (`AIza…`) are covered by the Google API key rule; both have tests. The fake e2e key `gemini-e2e-test-key` is an exact exception for `tests/e2e/run.sh` only.
