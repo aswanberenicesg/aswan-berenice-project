@@ -183,12 +183,14 @@ test('large initial Drive is recorded over several runs (resumable baseline)', (
   assert.equal(w.sentTexts().length, 0, 'no notifications for old files');
 });
 
-test('invalid page token: monitoring restarts from now and the owner is told', () => {
+test('invalid page token: the owner is told and the snapshots are kept (no silent re-baseline)', () => {
   const w = ready();
   w.drive.put({ id: 'x', name: 'x.pdf' });
-  w.drive.validFrom = w.drive.seq + 100;
+  w.drive.validFrom = w.drive.seq;
   w.run('tick()');
-  assert.ok(w.sentTexts().some((t) => t.includes('أُعيدت تهيئة متابعة Google Drive')));
+  assert.ok(w.sentTexts().some((t) => t.includes('أُعيد ضبط متابعة Google Drive')));
+  assert.ok(w.sentTexts().some((t) => t.includes('x.pdf')), 'the file created while the token was rejected is still reported (by the reconciliation)');
+  assert.ok(w.drive.stateJson().snap.plan, 'snapshots kept');
   w.drive.validFrom = 0;
 });
 

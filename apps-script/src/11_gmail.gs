@@ -25,6 +25,7 @@ function gmailInit_() {
   map[GMAIL_KEYS.cursor] = String(profile.historyId);
   map[GMAIL_KEYS.queue] = [];
   map[GMAIL_KEYS.lastSync] = new Date().toISOString();
+  map['state.gmail.baselineAt'] = new Date().toISOString(); // the daily reconciliation never looks earlier
   commit_(map);
   logInfo_('gmail cursor initialized');
   return String(profile.historyId);
@@ -180,12 +181,23 @@ function gmailTick_(cfg) {
       result.skipped++;
       continue;
     }
-    var parsed = parseMessage_(msg, { bodyMaxChars: cfg.ai.maxInputChars, accountIndex: cfg.gmail.accountIndex });
-    var summary = summarizeEmail_(parsed, cfg);
-    var html = formatGmailNotification_(parsed, summary, cfg);
+    var parsed, summary, html;
+    try {
+      parsed = parseMessage_(msg, { bodyMaxChars: cfg.ai.maxInputChars, accountIndex: cfg.gmail.accountIndex });
+      summary = summarizeEmail_(parsed, cfg);
+      html = formatGmailNotification_(parsed, summary, cfg);
+      rememberGmailDetails_(parsed, summary);
+    } catch (e) {
+      if (e instanceof QuotaError) throw e;
+      // A message that cannot be parsed must not block the queue forever (old n8n: "gmail_backlog").
+      logError_('gmail message could not be parsed; minimal notification sent', { error: String(e && e.message) });
+      parsed = { messageId: id, subject: '', senderName: '', senderEmail: '', receivedAt: new Date(Number(msg.internalDate) || Date.now()).toISOString(), attachmentCount: 0, gmailUrl: gmailUrl_(id, cfg.gmail.accountIndex) };
+      summary = { importance: 'normal', required_actions: [], deadlines: [], source: 'local' };
+      html = '📧 <b>رسالة بريد جديدة</b>\n\nتعذر تحليل محتوى هذه الرسالة، فلم يُعرض ملخصها.\n' + linkHtml_(parsed.gmailUrl, 'فتح الرسالة في Gmail');
+    }
 
     markInflight_('gmail', id);
-    var sent = telegramSend_(cfg, cfg.ownerId, html);
+    var sent = telegramSend_(cfg, cfg.ownerId, html, detailsButton_('g', id));
     if (sent.ok || sent.drop) {
       queue = queue.slice(1);
       var done = sent.ok ? gmailStatsUpdate_(parsed, summary, cfg) : {};
@@ -204,5 +216,9 @@ function gmailTick_(cfg) {
     throw err;
   }
   result.remaining = queue.length;
+  if (hasTime_(60000)) {
+    var rec = gmailReconcile_(cfg);
+    if (rec) { result.reconcile = rec; result.remaining = getJson_(GMAIL_KEYS.queue, []).length; }
+  }
   return result;
 }

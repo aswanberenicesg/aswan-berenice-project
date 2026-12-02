@@ -30,46 +30,20 @@ var CHANGE_LIST_ARGS = {
 
 // ----------------------------------------------------------------------------- state file (appData)
 
-function driveStateFileId_() {
-  var id = props_().getProperty(DRIVE_KEYS.fileId);
-  if (id) return id;
-  var res = withRetry_(function () {
-    return Drive.Files.list({ spaces: 'appDataFolder', q: "name = '" + DRIVE_STATE_NAME + "'", fields: 'files(id)', pageSize: 10 });
-  }, 'drive.appdata.find');
-  var f = (res.files || [])[0];
-  if (f) props_().setProperty(DRIVE_KEYS.fileId, f.id);
-  return f ? f.id : null;
-}
-
 function loadDriveState_() {
-  var id = driveStateFileId_();
-  if (!id) return null;
-  var res = fetchJson_('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(id) + '?alt=media', {
-    method: 'get', headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
-  });
-  if (res.status === 404) {
-    props_().deleteProperty(DRIVE_KEYS.fileId);
-    return null;
-  }
-  if (!res.ok || !res.body || res.body.v !== 1) throw new Error('Drive state file unreadable (HTTP ' + res.status + ')');
-  return res.body;
+  var st = appDataLoad_(DRIVE_STATE_NAME, DRIVE_KEYS.fileId);
+  if (st && st.v !== 1) throw new Error('Drive state file has an unknown version');
+  return st;
 }
 
 function saveDriveState_(state) {
-  var blob = Utilities.newBlob(JSON.stringify(state), 'application/json', DRIVE_STATE_NAME);
-  var id = driveStateFileId_();
-  if (id) {
-    withRetry_(function () { return Drive.Files.update({}, id, blob); }, 'drive.appdata.update');
-  } else {
-    var created = withRetry_(function () {
-      return Drive.Files.create({ name: DRIVE_STATE_NAME, parents: ['appDataFolder'], mimeType: 'application/json' }, blob, { fields: 'id' });
-    }, 'drive.appdata.create');
-    props_().setProperty(DRIVE_KEYS.fileId, created.id);
-  }
+  appDataSave_(DRIVE_STATE_NAME, DRIVE_KEYS.fileId, state);
   var map = {};
   map[DRIVE_KEYS.tokenHint] = state.token;
   map[DRIVE_KEYS.pending] = String((state.pending || []).length);
   map[DRIVE_KEYS.baselineDone] = state.baselineDone ? 'true' : 'false';
+  map[RECONCILE_KEYS.driveActive] = state.rec ? 'true' : 'false';
+  map[RECONCILE_KEYS.driveDay] = state.recDay || null;
   commit_(map);
 }
 
@@ -88,6 +62,8 @@ function newDriveState_() {
     snap: {},
     pending: [],
     cool: {},
+    rec: null, // reconciliation in progress (see 22_drive_reconcile.gs)
+    recDay: dateKey_(new Date(), getConfig_().tz), // first daily reconciliation: tomorrow
   };
 }
 
@@ -224,6 +200,7 @@ function driveDispatch_(state, cfg) {
 
   // Quiet (cooldown) events are counted but not sent.
   if (split.quiet.length) {
+    split.quiet.forEach(rememberDriveDetails_);
     var q = driveStatsUpdate_(split.quiet, cfg);
     q[DRIVE_KEYS.sent] = pushBounded_(getJson_(DRIVE_KEYS.sent, []), split.quiet.map(function (e) { return hashKey_(e.event_key); }), LIMITS.DRIVE_SENT_MAX);
     commit_(q);
@@ -236,6 +213,7 @@ function driveDispatch_(state, cfg) {
   if (toSend.length > cfg.drive.burstThreshold) {
     var hashes = toSend.map(function (e) { return hashKey_(e.event_key); });
     var burstKey = hashKey_('burst:' + hashes.join(','));
+    toSend.forEach(rememberDriveDetails_);
     markInflight_('drive', burstKey);
     var r = telegramSend_(cfg, cfg.ownerId, formatDriveBurst_(toSend, cfg));
     if (!r.ok && !r.drop) {
@@ -254,8 +232,9 @@ function driveDispatch_(state, cfg) {
     if (!hasTime_(30000)) break;
     var e = toSend[i];
     var h = hashKey_(e.event_key);
+    rememberDriveDetails_(e);
     markInflight_('drive', h);
-    var res = telegramSend_(cfg, cfg.ownerId, formatDriveNotification_(e, cfg));
+    var res = telegramSend_(cfg, cfg.ownerId, formatDriveNotification_(e, cfg), detailsButton_('d', driveRef_(e)));
     if (!res.ok && !res.drop) {
       props_().deleteProperty(inflightKey_('drive'));
       throw telegramError_(res);
@@ -280,7 +259,7 @@ function driveTick_(cfg) {
     return { initialized: true };
   }
   var idle = p.getProperty(DRIVE_KEYS.pending) === '0' && p.getProperty(DRIVE_KEYS.baselineDone) === 'true' &&
-    !p.getProperty(inflightKey_('drive'));
+    !p.getProperty(inflightKey_('drive')) && !driveReconcilePending_(cfg);
   try {
     if (idle && !driveHasChanges_(hint)) return { idle: true };
   } catch (e) {
@@ -306,16 +285,26 @@ function driveTick_(cfg) {
     report.added = driveReadChanges_(state);
   } catch (e) {
     if (e.kind !== 'not_found' && e.kind !== 'invalid_token') throw e;
-    // The page token is no longer valid: restart from now and rebuild the baseline silently.
-    var fresh = newDriveState_();
-    fresh.pending = state.pending;
-    saveDriveState_(fresh);
-    safeNotifyOwner_('⚠️ <b>أُعيدت تهيئة متابعة Google Drive</b>\nأصبح رمز المتابعة غير صالح، فبدأت المتابعة من الآن. قد تكون بعض التغييرات السابقة لم تُرصد.');
-    return { reset: true };
+    // The page token is no longer valid (old n8n "recover_drive"): new token, snapshots kept, and a
+    // full reconciliation reports whatever changed in between.
+    driveTokenReset_(state);
+    report.reset = true;
+    saveDriveState_(state);
+    safeNotifyOwner_('⚠️ <b>أُعيد ضبط متابعة Google Drive</b>\nرفضت Google رمز المتابعة القديم، فبدأت المتابعة من الآن مع مطابقة كاملة لملفاتك بآخر حالة معروفة. ستصلك الفروقات (إنشاء، إعادة تسمية، نقل، حذف، مشاركة، تعديل) خلال التشغيلات القادمة، وقد تظهر عدة تعديلات على نفس الملف كتعديل واحد.');
   }
   // Persist token + snapshots + pending BEFORE sending anything.
   saveDriveState_(state);
   if (driveDispatch_(state, cfg)) saveDriveState_(state);
+
+  // Daily reconciliation (or the one started by a token reset), resumable across runs.
+  if (hasTime_(90000)) {
+    var rec = driveReconcileStep_(state, cfg);
+    if (rec) {
+      report.reconcile = rec;
+      saveDriveState_(state);
+      if (driveDispatch_(state, cfg)) saveDriveState_(state);
+    }
+  }
   report.pending = state.pending.length;
   return report;
 }

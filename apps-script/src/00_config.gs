@@ -6,7 +6,7 @@
  */
 
 var APP_NAME = 'Aswan Berenice Project';
-var APP_VERSION = '2.0.0-gas';
+var APP_VERSION = '2.1.0-gas';
 
 /** Defaults for every documented setting. Values in Script Properties override them. */
 var CONFIG_DEFAULTS = {
@@ -18,6 +18,7 @@ var CONFIG_DEFAULTS = {
   GEMINI_MODEL: 'gemini-3.5-flash-lite',
   OPENAI_API_KEY: '',
   OPENAI_MODEL: 'gpt-6-luna',
+  OPENAI_REASONING_EFFORT: 'low',
   AI_MAX_INPUT_CHARS: '12000',
   TIMEZONE: 'Africa/Cairo',
   DAILY_DIGEST_HOUR: '21',
@@ -30,6 +31,7 @@ var CONFIG_DEFAULTS = {
   SHOW_EMAIL_SNIPPET: 'true',
   DRIVE_BURST_THRESHOLD: '15',
   DRIVE_MODIFY_COOLDOWN_MINUTES: '10',
+  DAILY_RECONCILE_TIME: '03:30',
   ALERT_AFTER_FAILURES: '3',
 };
 
@@ -94,6 +96,9 @@ function normalizeConfig_(c) {
       geminiModel: c.GEMINI_MODEL,
       openaiKey: c.OPENAI_API_KEY,
       openaiModel: c.OPENAI_MODEL,
+      // Reasoning models spend part of max_completion_tokens on reasoning; "low" keeps a short summary
+      // within budget. Empty or "default" = do not send the parameter (for non-reasoning models).
+      openaiEffort: /^(default|)$/i.test(String(c.OPENAI_REASONING_EFFORT || '').trim()) ? '' : String(c.OPENAI_REASONING_EFFORT).trim().toLowerCase(),
       maxInputChars: Math.min(int_(c.AI_MAX_INPUT_CHARS, 12000, 500), LIMITS.AI_MAX_INPUT_CHARS),
     },
     tz: c.TIMEZONE || 'Africa/Cairo',
@@ -111,8 +116,18 @@ function normalizeConfig_(c) {
       burstThreshold: int_(c.DRIVE_BURST_THRESHOLD, 15, 2, 500),
       modifyCooldownMin: int_(c.DRIVE_MODIFY_COOLDOWN_MINUTES, 10, 0, 1440),
     },
+    reconcile: parseReconcileTime_(c.DAILY_RECONCILE_TIME),
     alertAfterFailures: int_(c.ALERT_AFTER_FAILURES, 3, 1, 50),
   };
+}
+
+/** "HH:MM" (local time in TIMEZONE) or "off". Anything else falls back to 03:30 and is reported by validateConfig_. */
+function parseReconcileTime_(v) {
+  var s = String(v == null ? '' : v).trim().toLowerCase();
+  if (s === 'off' || s === 'false') return { enabled: false, hour: 3, minute: 30, valid: true };
+  var m = /^(\d{1,2}):(\d{2})$/.exec(s);
+  if (m && Number(m[1]) <= 23 && Number(m[2]) <= 59) return { enabled: true, hour: Number(m[1]), minute: Number(m[2]), valid: true };
+  return { enabled: true, hour: 3, minute: 30, valid: false };
 }
 
 /**
@@ -134,8 +149,10 @@ function validateConfig_(cfg) {
     if (cfg.ai.provider === 'openai') {
       if (!cfg.ai.openaiKey) problems.push('AI_ENABLED=true ومزود openai مختار لكن OPENAI_API_KEY غير موجود.');
       if (!MODEL_NAME_RE.test(cfg.ai.openaiModel)) problems.push('OPENAI_MODEL اسم نموذج غير صالح.');
+      if (cfg.ai.openaiEffort && !/^(none|minimal|low|medium|high|xhigh)$/.test(cfg.ai.openaiEffort)) problems.push('OPENAI_REASONING_EFFORT يجب أن يكون low أو medium أو high أو minimal أو none أو default.');
     }
   }
+  if (cfg.reconcile && !cfg.reconcile.valid) problems.push('DAILY_RECONCILE_TIME يجب أن يكون بالشكل HH:MM (مثل 03:30) أو off.');
   // Java's formatDate silently falls back to GMT for unknown zones, so check the name's shape.
   if (!/^(UTC|GMT|[A-Za-z]+(\/[A-Za-z0-9_+-]+){1,2})$/.test(cfg.tz)) problems.push('TIMEZONE غير صالح (مثال: Africa/Cairo).');
   return problems;

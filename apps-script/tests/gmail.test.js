@@ -254,3 +254,22 @@ test('logs never contain message bodies or subjects', () => {
   assert.ok(!logs.includes('Top secret subject'));
   assert.ok(!logs.includes('Very private body text'));
 });
+
+test('a message that cannot be parsed does not block the queue (minimal notification, next message still sent)', () => {
+  const w = createWorld();
+  w.configure();
+  w.run('setup()');
+  w.telegram.sent.length = 0;
+  w.clock.advance(60000);
+  const bad = w.gmail.deliver(gmailMessage({ subject: 'Broken', text: 'x' }));
+  w.gmail.deliver(gmailMessage({ subject: 'Fine after broken', text: 'x' }));
+  w.run(`(function(){ var orig = parseMessage_; parseMessage_ = function (m, o) { if (m.id === '${bad}') throw new Error('boom'); return orig(m, o); }; })()`);
+  w.run('tick()');
+  const texts = w.sentTexts();
+  assert.equal(texts.length, 2);
+  assert.match(texts[0], /تعذر تحليل محتوى هذه الرسالة/);
+  assert.match(texts[0], new RegExp(bad));
+  assert.match(texts[1], /Fine after broken/);
+  w.run('tick()');
+  assert.equal(w.sentTexts().length, 2, 'not repeated');
+});

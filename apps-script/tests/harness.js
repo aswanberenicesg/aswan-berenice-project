@@ -339,6 +339,14 @@ class FakeTelegram {
     const chatId = (extra && extra.chatId) || fromId;
     this.updates.push({ update_id: this.nextUpdateId++, message: { message_id: 1, text, from: { id: Number(fromId), is_bot: !!(extra && extra.isBot), first_name: 'U' }, chat: { id: Number(chatId), type: chatType } } });
   }
+  /** A press on an inline button. messageId is the message that carried the button. */
+  pushCallback(fromId, data, extra) {
+    const chatType = (extra && extra.chatType) || 'private';
+    const chatId = (extra && extra.chatId) || fromId;
+    this.updates.push({ update_id: this.nextUpdateId++, callback_query: { id: 'cbq' + this.nextUpdateId, data, chat_instance: 'ci',
+      from: { id: Number(fromId), is_bot: false, first_name: 'U' },
+      message: { message_id: (extra && extra.messageId) || 77, chat: { id: Number(chatId), type: chatType }, text: 'notification' } } });
+  }
   handle(method, payload) {
     this.calls.push({ method, payload });
     const fi = this.fail.findIndex((f) => f.method === method || f.method === '*');
@@ -365,6 +373,10 @@ class FakeTelegram {
       case 'deleteWebhook': this.webhook = ''; return { status: 200, body: { ok: true, result: true } };
       case 'getWebhookInfo': return { status: 200, body: { ok: true, result: { url: this.webhook } } };
       case 'setMyCommands': return { status: 200, body: { ok: true, result: true } };
+      case 'answerCallbackQuery':
+        // Polling answers minutes later: the real API then says the query is too old.
+        if (this.callbackTooOld) return { status: 400, body: { ok: false, error_code: 400, description: 'Bad Request: query is too old and response timeout expired or query ID is invalid' } };
+        return { status: 200, body: { ok: true, result: true } };
       default: return { status: 404, body: { ok: false, description: 'Not Found' } };
     }
   }
@@ -426,6 +438,12 @@ function createWorld(options) {
       });
       let m;
       if ((m = /^https:\/\/api\.telegram\.org\/bot([^/]+)\/(\w+)$/.exec(url))) {
+        if (world.telegram.timeoutAfterDelivery && m[2] === 'sendMessage') {
+          // Telegram accepted the message but the response never arrived in time.
+          world.telegram.timeoutAfterDelivery--;
+          world.telegram.handle(m[2], JSON.parse(opts.payload || '{}'));
+          throw new Error('Exception: Timeout: ' + url.replace(/bot[^/]+/, 'bot<t>'));
+        }
         if (m[1] !== FAKE.botToken) return respond({ status: 401, body: { ok: false, error_code: 401, description: 'Unauthorized' } });
         return respond(world.telegram.handle(m[2], JSON.parse(opts.payload || '{}')));
       }

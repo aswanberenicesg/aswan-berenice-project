@@ -13,7 +13,7 @@
  */
 
 var APP_NAME = 'Aswan Berenice Project';
-var APP_VERSION = '2.0.0-gas';
+var APP_VERSION = '2.1.0-gas';
 
 /** Defaults for every documented setting. Values in Script Properties override them. */
 var CONFIG_DEFAULTS = {
@@ -25,6 +25,7 @@ var CONFIG_DEFAULTS = {
   GEMINI_MODEL: 'gemini-3.5-flash-lite',
   OPENAI_API_KEY: '',
   OPENAI_MODEL: 'gpt-6-luna',
+  OPENAI_REASONING_EFFORT: 'low',
   AI_MAX_INPUT_CHARS: '12000',
   TIMEZONE: 'Africa/Cairo',
   DAILY_DIGEST_HOUR: '21',
@@ -37,6 +38,7 @@ var CONFIG_DEFAULTS = {
   SHOW_EMAIL_SNIPPET: 'true',
   DRIVE_BURST_THRESHOLD: '15',
   DRIVE_MODIFY_COOLDOWN_MINUTES: '10',
+  DAILY_RECONCILE_TIME: '03:30',
   ALERT_AFTER_FAILURES: '3',
 };
 
@@ -101,6 +103,9 @@ function normalizeConfig_(c) {
       geminiModel: c.GEMINI_MODEL,
       openaiKey: c.OPENAI_API_KEY,
       openaiModel: c.OPENAI_MODEL,
+      // Reasoning models spend part of max_completion_tokens on reasoning; "low" keeps a short summary
+      // within budget. Empty or "default" = do not send the parameter (for non-reasoning models).
+      openaiEffort: /^(default|)$/i.test(String(c.OPENAI_REASONING_EFFORT || '').trim()) ? '' : String(c.OPENAI_REASONING_EFFORT).trim().toLowerCase(),
       maxInputChars: Math.min(int_(c.AI_MAX_INPUT_CHARS, 12000, 500), LIMITS.AI_MAX_INPUT_CHARS),
     },
     tz: c.TIMEZONE || 'Africa/Cairo',
@@ -118,8 +123,18 @@ function normalizeConfig_(c) {
       burstThreshold: int_(c.DRIVE_BURST_THRESHOLD, 15, 2, 500),
       modifyCooldownMin: int_(c.DRIVE_MODIFY_COOLDOWN_MINUTES, 10, 0, 1440),
     },
+    reconcile: parseReconcileTime_(c.DAILY_RECONCILE_TIME),
     alertAfterFailures: int_(c.ALERT_AFTER_FAILURES, 3, 1, 50),
   };
+}
+
+/** "HH:MM" (local time in TIMEZONE) or "off". Anything else falls back to 03:30 and is reported by validateConfig_. */
+function parseReconcileTime_(v) {
+  var s = String(v == null ? '' : v).trim().toLowerCase();
+  if (s === 'off' || s === 'false') return { enabled: false, hour: 3, minute: 30, valid: true };
+  var m = /^(\d{1,2}):(\d{2})$/.exec(s);
+  if (m && Number(m[1]) <= 23 && Number(m[2]) <= 59) return { enabled: true, hour: Number(m[1]), minute: Number(m[2]), valid: true };
+  return { enabled: true, hour: 3, minute: 30, valid: false };
 }
 
 /**
@@ -141,8 +156,10 @@ function validateConfig_(cfg) {
     if (cfg.ai.provider === 'openai') {
       if (!cfg.ai.openaiKey) problems.push('AI_ENABLED=true ومزود openai مختار لكن OPENAI_API_KEY غير موجود.');
       if (!MODEL_NAME_RE.test(cfg.ai.openaiModel)) problems.push('OPENAI_MODEL اسم نموذج غير صالح.');
+      if (cfg.ai.openaiEffort && !/^(none|minimal|low|medium|high|xhigh)$/.test(cfg.ai.openaiEffort)) problems.push('OPENAI_REASONING_EFFORT يجب أن يكون low أو medium أو high أو minimal أو none أو default.');
     }
   }
+  if (cfg.reconcile && !cfg.reconcile.valid) problems.push('DAILY_RECONCILE_TIME يجب أن يكون بالشكل HH:MM (مثل 03:30) أو off.');
   // Java's formatDate silently falls back to GMT for unknown zones, so check the name's shape.
   if (!/^(UTC|GMT|[A-Za-z]+(\/[A-Za-z0-9_+-]+){1,2})$/.test(cfg.tz)) problems.push('TIMEZONE غير صالح (مثال: Africa/Cairo).');
   return problems;
@@ -702,6 +719,9 @@ function fetchJson_(url, options, opts) {
       var msg = String(e && e.message ? e.message : e);
       if (isQuotaMessage_(msg)) throw new QuotaError(msg);
       last = { ok: false, status: 0, body: null, text: '', error: 'network: ' + truncate_(redact_(msg), 200) };
+      // A timeout may happen AFTER the server acted (e.g. Telegram delivered the message): callers
+      // that must not repeat a side effect ask for no retry and get timeout=true.
+      if (o.noRetryOnTimeout && /timeout|timed out/i.test(msg)) { last.timeout = true; return last; }
       if (attempt < o.attempts - 1 && hasTime_(20000)) { Utilities.sleep(backoffMs_(attempt, o)); continue; }
       return last;
     }
@@ -734,6 +754,55 @@ function explainError_(component, message) {
   if (kind === 'transient') return 'خطأ مؤقت من خدمة Google أو الشبكة. سيعيد النظام المحاولة تلقائيًا ولن تُفقد الأحداث.';
   if (component === 'telegram') return 'تعذر الاتصال بـ Telegram. تأكد من صحة رمز البوت ومن أنك أرسلت /start للبوت.';
   return 'حدث خطأ غير متوقع. سيعيد النظام المحاولة في التشغيل التالي.';
+}
+
+// ===== 05_appdata.gs =====
+/**
+ * Small JSON files in the app's private Drive "appDataFolder" (scope drive.appdata). The folder is
+ * hidden, not part of My Drive, not visible in the Drive change feed, and grants no access to the
+ * owner's own files. Used for the Drive state file and the bounded "details" log of recent
+ * notifications (for the Telegram «التفاصيل» button).
+ */
+
+function appDataFileId_(name, propKey) {
+  var id = props_().getProperty(propKey);
+  if (id) return id;
+  var res = withRetry_(function () {
+    return Drive.Files.list({ spaces: 'appDataFolder', q: "name = '" + name + "'", fields: 'files(id)', pageSize: 10 });
+  }, 'drive.appdata.find');
+  var f = (res.files || [])[0];
+  if (f) props_().setProperty(propKey, f.id);
+  return f ? f.id : null;
+}
+
+/** Read a JSON file; null if it does not exist. Throws if it exists but cannot be read. */
+function appDataLoad_(name, propKey) {
+  var id = appDataFileId_(name, propKey);
+  if (!id) return null;
+  var res = fetchJson_('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(id) + '?alt=media', {
+    method: 'get', headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
+  });
+  if (res.status === 404) {
+    props_().deleteProperty(propKey);
+    return null;
+  }
+  if (!res.ok || !res.body || typeof res.body !== 'object') throw new Error(name + ' unreadable (HTTP ' + res.status + ')');
+  return res.body;
+}
+
+/** Replace the whole file content in one write (create it on first use). */
+function appDataSave_(name, propKey, obj) {
+  var blob = Utilities.newBlob(JSON.stringify(obj), 'application/json', name);
+  var id = appDataFileId_(name, propKey);
+  if (id) {
+    withRetry_(function () { return Drive.Files.update({}, id, blob); }, 'drive.appdata.update');
+    return id;
+  }
+  var created = withRetry_(function () {
+    return Drive.Files.create({ name: name, parents: ['appDataFolder'], mimeType: 'application/json' }, blob, { fields: 'id' });
+  }, 'drive.appdata.create');
+  props_().setProperty(propKey, created.id);
+  return created.id;
 }
 
 // ===== 10_gmail_parse.gs =====
@@ -913,6 +982,7 @@ function gmailInit_() {
   map[GMAIL_KEYS.cursor] = String(profile.historyId);
   map[GMAIL_KEYS.queue] = [];
   map[GMAIL_KEYS.lastSync] = new Date().toISOString();
+  map['state.gmail.baselineAt'] = new Date().toISOString(); // the daily reconciliation never looks earlier
   commit_(map);
   logInfo_('gmail cursor initialized');
   return String(profile.historyId);
@@ -1068,12 +1138,23 @@ function gmailTick_(cfg) {
       result.skipped++;
       continue;
     }
-    var parsed = parseMessage_(msg, { bodyMaxChars: cfg.ai.maxInputChars, accountIndex: cfg.gmail.accountIndex });
-    var summary = summarizeEmail_(parsed, cfg);
-    var html = formatGmailNotification_(parsed, summary, cfg);
+    var parsed, summary, html;
+    try {
+      parsed = parseMessage_(msg, { bodyMaxChars: cfg.ai.maxInputChars, accountIndex: cfg.gmail.accountIndex });
+      summary = summarizeEmail_(parsed, cfg);
+      html = formatGmailNotification_(parsed, summary, cfg);
+      rememberGmailDetails_(parsed, summary);
+    } catch (e) {
+      if (e instanceof QuotaError) throw e;
+      // A message that cannot be parsed must not block the queue forever (old n8n: "gmail_backlog").
+      logError_('gmail message could not be parsed; minimal notification sent', { error: String(e && e.message) });
+      parsed = { messageId: id, subject: '', senderName: '', senderEmail: '', receivedAt: new Date(Number(msg.internalDate) || Date.now()).toISOString(), attachmentCount: 0, gmailUrl: gmailUrl_(id, cfg.gmail.accountIndex) };
+      summary = { importance: 'normal', required_actions: [], deadlines: [], source: 'local' };
+      html = '📧 <b>رسالة بريد جديدة</b>\n\nتعذر تحليل محتوى هذه الرسالة، فلم يُعرض ملخصها.\n' + linkHtml_(parsed.gmailUrl, 'فتح الرسالة في Gmail');
+    }
 
     markInflight_('gmail', id);
-    var sent = telegramSend_(cfg, cfg.ownerId, html);
+    var sent = telegramSend_(cfg, cfg.ownerId, html, detailsButton_('g', id));
     if (sent.ok || sent.drop) {
       queue = queue.slice(1);
       var done = sent.ok ? gmailStatsUpdate_(parsed, summary, cfg) : {};
@@ -1092,6 +1173,10 @@ function gmailTick_(cfg) {
     throw err;
   }
   result.remaining = queue.length;
+  if (hasTime_(60000)) {
+    var rec = gmailReconcile_(cfg);
+    if (rec) { result.reconcile = rec; result.remaining = getJson_(GMAIL_KEYS.queue, []).length; }
+  }
   return result;
 }
 
@@ -1431,46 +1516,20 @@ var CHANGE_LIST_ARGS = {
 
 // ----------------------------------------------------------------------------- state file (appData)
 
-function driveStateFileId_() {
-  var id = props_().getProperty(DRIVE_KEYS.fileId);
-  if (id) return id;
-  var res = withRetry_(function () {
-    return Drive.Files.list({ spaces: 'appDataFolder', q: "name = '" + DRIVE_STATE_NAME + "'", fields: 'files(id)', pageSize: 10 });
-  }, 'drive.appdata.find');
-  var f = (res.files || [])[0];
-  if (f) props_().setProperty(DRIVE_KEYS.fileId, f.id);
-  return f ? f.id : null;
-}
-
 function loadDriveState_() {
-  var id = driveStateFileId_();
-  if (!id) return null;
-  var res = fetchJson_('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(id) + '?alt=media', {
-    method: 'get', headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
-  });
-  if (res.status === 404) {
-    props_().deleteProperty(DRIVE_KEYS.fileId);
-    return null;
-  }
-  if (!res.ok || !res.body || res.body.v !== 1) throw new Error('Drive state file unreadable (HTTP ' + res.status + ')');
-  return res.body;
+  var st = appDataLoad_(DRIVE_STATE_NAME, DRIVE_KEYS.fileId);
+  if (st && st.v !== 1) throw new Error('Drive state file has an unknown version');
+  return st;
 }
 
 function saveDriveState_(state) {
-  var blob = Utilities.newBlob(JSON.stringify(state), 'application/json', DRIVE_STATE_NAME);
-  var id = driveStateFileId_();
-  if (id) {
-    withRetry_(function () { return Drive.Files.update({}, id, blob); }, 'drive.appdata.update');
-  } else {
-    var created = withRetry_(function () {
-      return Drive.Files.create({ name: DRIVE_STATE_NAME, parents: ['appDataFolder'], mimeType: 'application/json' }, blob, { fields: 'id' });
-    }, 'drive.appdata.create');
-    props_().setProperty(DRIVE_KEYS.fileId, created.id);
-  }
+  appDataSave_(DRIVE_STATE_NAME, DRIVE_KEYS.fileId, state);
   var map = {};
   map[DRIVE_KEYS.tokenHint] = state.token;
   map[DRIVE_KEYS.pending] = String((state.pending || []).length);
   map[DRIVE_KEYS.baselineDone] = state.baselineDone ? 'true' : 'false';
+  map[RECONCILE_KEYS.driveActive] = state.rec ? 'true' : 'false';
+  map[RECONCILE_KEYS.driveDay] = state.recDay || null;
   commit_(map);
 }
 
@@ -1489,6 +1548,8 @@ function newDriveState_() {
     snap: {},
     pending: [],
     cool: {},
+    rec: null, // reconciliation in progress (see 22_drive_reconcile.gs)
+    recDay: dateKey_(new Date(), getConfig_().tz), // first daily reconciliation: tomorrow
   };
 }
 
@@ -1625,6 +1686,7 @@ function driveDispatch_(state, cfg) {
 
   // Quiet (cooldown) events are counted but not sent.
   if (split.quiet.length) {
+    split.quiet.forEach(rememberDriveDetails_);
     var q = driveStatsUpdate_(split.quiet, cfg);
     q[DRIVE_KEYS.sent] = pushBounded_(getJson_(DRIVE_KEYS.sent, []), split.quiet.map(function (e) { return hashKey_(e.event_key); }), LIMITS.DRIVE_SENT_MAX);
     commit_(q);
@@ -1637,6 +1699,7 @@ function driveDispatch_(state, cfg) {
   if (toSend.length > cfg.drive.burstThreshold) {
     var hashes = toSend.map(function (e) { return hashKey_(e.event_key); });
     var burstKey = hashKey_('burst:' + hashes.join(','));
+    toSend.forEach(rememberDriveDetails_);
     markInflight_('drive', burstKey);
     var r = telegramSend_(cfg, cfg.ownerId, formatDriveBurst_(toSend, cfg));
     if (!r.ok && !r.drop) {
@@ -1655,8 +1718,9 @@ function driveDispatch_(state, cfg) {
     if (!hasTime_(30000)) break;
     var e = toSend[i];
     var h = hashKey_(e.event_key);
+    rememberDriveDetails_(e);
     markInflight_('drive', h);
-    var res = telegramSend_(cfg, cfg.ownerId, formatDriveNotification_(e, cfg));
+    var res = telegramSend_(cfg, cfg.ownerId, formatDriveNotification_(e, cfg), detailsButton_('d', driveRef_(e)));
     if (!res.ok && !res.drop) {
       props_().deleteProperty(inflightKey_('drive'));
       throw telegramError_(res);
@@ -1681,7 +1745,7 @@ function driveTick_(cfg) {
     return { initialized: true };
   }
   var idle = p.getProperty(DRIVE_KEYS.pending) === '0' && p.getProperty(DRIVE_KEYS.baselineDone) === 'true' &&
-    !p.getProperty(inflightKey_('drive'));
+    !p.getProperty(inflightKey_('drive')) && !driveReconcilePending_(cfg);
   try {
     if (idle && !driveHasChanges_(hint)) return { idle: true };
   } catch (e) {
@@ -1707,18 +1771,219 @@ function driveTick_(cfg) {
     report.added = driveReadChanges_(state);
   } catch (e) {
     if (e.kind !== 'not_found' && e.kind !== 'invalid_token') throw e;
-    // The page token is no longer valid: restart from now and rebuild the baseline silently.
-    var fresh = newDriveState_();
-    fresh.pending = state.pending;
-    saveDriveState_(fresh);
-    safeNotifyOwner_('⚠️ <b>أُعيدت تهيئة متابعة Google Drive</b>\nأصبح رمز المتابعة غير صالح، فبدأت المتابعة من الآن. قد تكون بعض التغييرات السابقة لم تُرصد.');
-    return { reset: true };
+    // The page token is no longer valid (old n8n "recover_drive"): new token, snapshots kept, and a
+    // full reconciliation reports whatever changed in between.
+    driveTokenReset_(state);
+    report.reset = true;
+    saveDriveState_(state);
+    safeNotifyOwner_('⚠️ <b>أُعيد ضبط متابعة Google Drive</b>\nرفضت Google رمز المتابعة القديم، فبدأت المتابعة من الآن مع مطابقة كاملة لملفاتك بآخر حالة معروفة. ستصلك الفروقات (إنشاء، إعادة تسمية، نقل، حذف، مشاركة، تعديل) خلال التشغيلات القادمة، وقد تظهر عدة تعديلات على نفس الملف كتعديل واحد.');
   }
   // Persist token + snapshots + pending BEFORE sending anything.
   saveDriveState_(state);
   if (driveDispatch_(state, cfg)) saveDriveState_(state);
+
+  // Daily reconciliation (or the one started by a token reset), resumable across runs.
+  if (hasTime_(90000)) {
+    var rec = driveReconcileStep_(state, cfg);
+    if (rec) {
+      report.reconcile = rec;
+      saveDriveState_(state);
+      if (driveDispatch_(state, cfg)) saveDriveState_(state);
+    }
+  }
   report.pending = state.pending.length;
   return report;
+}
+
+// ===== 22_drive_reconcile.gs =====
+/**
+ * Daily reconciliation (replaces the n8n edition's WF08 "Daily reconciliation 03:30").
+ *
+ * The n8n version listed every file once a day (files.list, corpora=user), compared the listing with
+ * the stored snapshots (source "reconcile"), turned snapshot files that no longer appear into
+ * removals, and re-enqueued Gmail messages of the last 48 hours that had not been processed.
+ *
+ * Here the same work is split over several scheduled runs because a run may last at most ~4.5 min:
+ *   phase "list"   : files.list pages (My Drive, metadata only) classified against the snapshots;
+ *   phase "verify" : snapshot files that were not listed are checked one by one with files.get, and
+ *                    only a confirmed 404 becomes "deleted" (safer than the old "absent = removed").
+ * Progress lives in the Drive state file (state.rec), so a run that stops halfway continues later.
+ * Events carry source "reconcile"; they share event keys with the Changes feed, so a change seen by
+ * both is notified once (ring.drive.sent).
+ *
+ * The same reconciliation also starts at once when Google rejects the change page token (the old
+ * "recover_drive" mode): a new token is taken, the snapshots are KEPT, and the listing reports
+ * whatever changed in between.
+ */
+
+var RECONCILE_KEYS = {
+  driveDay: 'state.drive.reconcileDay',
+  driveActive: 'state.drive.reconcileActive',
+  gmailDay: 'state.gmail.reconcileDay',
+  gmailBaseline: 'state.gmail.baselineAt',
+};
+var GMAIL_RECONCILE_WINDOW_MS = 48 * 3600000;
+var GMAIL_RECONCILE_MAX = 150;
+
+/** Today's key when the daily reconciliation is due (time passed and not yet started today), else null. */
+function reconcileDueDay_(now, lastDay, cfg) {
+  if (!cfg.reconcile.enabled) return null;
+  var p = zonedParts_(now, cfg.tz);
+  var today = dateKey_(now, cfg.tz);
+  if (p.hour * 60 + p.minute < cfg.reconcile.hour * 60 + cfg.reconcile.minute) return null;
+  return !lastDay || lastDay < today ? today : null;
+}
+
+/** True when driveTick_ must not take the idle fast path because reconciliation work is waiting. */
+function driveReconcilePending_(cfg) {
+  var p = props_();
+  if (p.getProperty(RECONCILE_KEYS.driveActive) === 'true') return true;
+  return !!reconcileDueDay_(new Date(), p.getProperty(RECONCILE_KEYS.driveDay), cfg);
+}
+
+function newReconcile_(day, reason) {
+  return { day: day, reason: reason, phase: 'list', pageToken: null, seen: {}, missing: null, startedAt: new Date().toISOString(), events: 0 };
+}
+
+function addReconcileEvents_(state, events, keys) {
+  var added = 0;
+  events.forEach(function (e) {
+    e.source = 'reconcile';
+    if (!keys[e.event_key] && state.pending.length < LIMITS.DRIVE_PENDING_MAX) {
+      keys[e.event_key] = true;
+      state.pending.push(e);
+      added++;
+    }
+  });
+  state.rec.events += added;
+  return added;
+}
+
+/**
+ * Continue (or start) the reconciliation. Returns {phase, added, done}. Mutates state (save it after).
+ * Starts only when state.rec exists or the daily time is due.
+ */
+function driveReconcileStep_(state, cfg) {
+  if (!state.rec) {
+    var day = reconcileDueDay_(new Date(), state.recDay, cfg);
+    if (!day || !state.baselineDone) return null;
+    state.rec = newReconcile_(day, 'daily');
+    state.recDay = day;
+  }
+  var rec = state.rec;
+  var snap = unpackAll_(state.snap);
+  var keys = {};
+  state.pending.forEach(function (e) { keys[e.event_key] = true; });
+  var added = 0;
+  var ctx = { baselineAt: state.baselineAt, rootId: state.rootId };
+
+  if (rec.phase === 'list') {
+    for (var i = 0; i < LIMITS.DRIVE_BASELINE_PAGES_PER_RUN && hasTime_(60000); i++) {
+      var args = {
+        corpora: 'user', spaces: 'drive', includeItemsFromAllDrives: false, supportsAllDrives: false,
+        pageSize: 1000, fields: DRIVE_LIST_FIELDS,
+      };
+      if (rec.pageToken) args.pageToken = rec.pageToken;
+      var page = withRetry_(function () { return Drive.Files.list(args); }, 'drive.files.list');
+      var changes = [];
+      (page.files || []).forEach(function (f) {
+        var n = normalizeFile_(f);
+        if (!n) return;
+        rec.seen[n.file_id] = 1;
+        changes.push({ file_id: n.file_id, removed: false, time: n.modified_time, file: n });
+      });
+      added += addReconcileEvents_(state, classifyBatch_(changes, snap, ctx), keys);
+      rec.pageToken = page.nextPageToken || null;
+      if (!page.nextPageToken) { rec.phase = 'verify'; break; }
+    }
+  }
+
+  if (rec.phase === 'verify') {
+    if (!rec.missing) {
+      rec.missing = Object.keys(snap).filter(function (id) { return !rec.seen[id] && id !== state.rootId; });
+      rec.seen = {}; // no longer needed: keep the state file small
+    }
+    while (rec.missing.length && hasTime_(30000)) {
+      var id = rec.missing[0];
+      var change;
+      try {
+        var file = withRetry_(function () { return Drive.Files.get(id, { fields: DRIVE_FILE_FIELDS, supportsAllDrives: false }); }, 'drive.files.get');
+        change = normalizeChange_({ fileId: id, removed: false, time: new Date().toISOString(), file: file });
+      } catch (e) {
+        if (e.kind !== 'not_found') throw e;
+        change = { file_id: id, removed: true, time: new Date().toISOString(), file: null };
+      }
+      if (change) added += addReconcileEvents_(state, classifyBatch_([change], snap, ctx), keys);
+      rec.missing.shift();
+    }
+  }
+
+  state.snap = packAll_(snap);
+  var done = rec.phase === 'verify' && rec.missing && rec.missing.length === 0;
+  var report = { phase: rec.phase, added: added, done: done, reason: rec.reason };
+  if (done) {
+    logInfo_('drive reconciliation finished', { reason: rec.reason, events: rec.events });
+    state.rec = null;
+  }
+  return report;
+}
+
+/** The change page token was rejected: take a new one, keep the snapshots, reconcile right away. */
+function driveTokenReset_(state) {
+  var token = withRetry_(function () { return Drive.Changes.getStartPageToken({ supportsAllDrives: false }); }, 'drive.startPageToken');
+  state.token = String(token.startPageToken);
+  if (!state.baselineDone) return; // the baseline listing still running covers it
+  if (!state.rec || state.rec.reason !== 'token_reset') state.rec = newReconcile_(state.recDay || '', 'token_reset');
+}
+
+// ----------------------------------------------------------------------------- Gmail
+
+/**
+ * Once a day, list INBOX mail of the last 48 hours (never before monitoring started) and queue any
+ * message that was neither notified nor queued. Mirrors the n8n reconcile; guarded so it can never
+ * re-notify: it does nothing when more than GMAIL_RECONCILE_MAX messages are in the window (the
+ * "seen" ring of 400 ids then may no longer cover the window).
+ */
+function gmailReconcile_(cfg) {
+  var p = props_();
+  var day = reconcileDueDay_(new Date(), p.getProperty(RECONCILE_KEYS.gmailDay), cfg);
+  if (!day) return null;
+  var baseline = Date.parse(p.getProperty(RECONCILE_KEYS.gmailBaseline) || '');
+  if (isNaN(baseline)) {
+    // Installed before this setting existed: start the window now, so older mail is never notified.
+    p.setProperty(RECONCILE_KEYS.gmailBaseline, new Date().toISOString());
+    p.setProperty(RECONCILE_KEYS.gmailDay, day);
+    return { skipped: 'no_baseline' };
+  }
+  var since = Math.max(baseline, Date.now() - GMAIL_RECONCILE_WINDOW_MS);
+  var q = gmailFallbackQuery_(since / 1000, cfg.gmail);
+  var ids = [];
+  var pageToken = null;
+  for (var i = 0; i < 3; i++) {
+    var args = { q: q, maxResults: 100, includeSpamTrash: !!(cfg.gmail.includeSpam || cfg.gmail.includeTrash) };
+    if (pageToken) args.pageToken = pageToken;
+    var page = withRetry_(function () { return Gmail.Users.Messages.list('me', args); }, 'gmail.messages.list');
+    (page.messages || []).forEach(function (m) { if (ids.indexOf(m.id) === -1) ids.push(m.id); });
+    pageToken = page.nextPageToken;
+    if (!pageToken || ids.length > GMAIL_RECONCILE_MAX) break;
+  }
+  var result = { listed: ids.length, queued: 0 };
+  if (ids.length > GMAIL_RECONCILE_MAX || pageToken) {
+    logWarn_('gmail reconciliation skipped: too many messages in the window', { listed: ids.length });
+    result.skipped = 'too_many';
+  } else {
+    var queue = getJson_(GMAIL_KEYS.queue, []);
+    var merged = mergeQueue_(queue, ids.reverse(), getJson_(GMAIL_KEYS.seen, []));
+    result.queued = merged.queue.length - queue.length;
+    var map = {};
+    map[GMAIL_KEYS.queue] = merged.queue;
+    map[RECONCILE_KEYS.gmailDay] = day;
+    commit_(map);
+    if (result.queued) logWarn_('gmail reconciliation queued missed messages', { count: result.queued });
+    return result;
+  }
+  p.setProperty(RECONCILE_KEYS.gmailDay, day);
+  return result;
 }
 
 // ===== 30_ai.gs =====
@@ -1803,7 +2068,7 @@ function geminiSchema_(schema) {
 }
 
 /** Build the HTTP request for the selected provider only. */
-function buildAiRequest_(provider, model, key, input) {
+function buildAiRequest_(provider, model, key, input, opts) {
   if (provider === 'gemini') {
     return {
       url: AI_ENDPOINTS.gemini + '/v1beta/models/' + encodeURIComponent(model) + ':generateContent',
@@ -1831,12 +2096,13 @@ function buildAiRequest_(provider, model, key, input) {
         method: 'post',
         contentType: 'application/json',
         headers: { Authorization: 'Bearer ' + key },
-        payload: JSON.stringify({
+        payload: JSON.stringify(Object.assign({
           model: model,
-          max_completion_tokens: 2000,
+          // Reasoning tokens count toward this limit, hence more room than the summary itself needs.
+          max_completion_tokens: 4000,
           response_format: { type: 'json_schema', json_schema: { name: 'email_summary', strict: true, schema: AI_SUMMARY_SCHEMA } },
           messages: [{ role: 'system', content: input.system }, { role: 'user', content: input.user }],
-        }),
+        }, opts && opts.reasoningEffort ? { reasoning_effort: opts.reasoningEffort } : {})),
       },
     };
   }
@@ -1976,7 +2242,7 @@ function summarizeEmail_(parsed, cfg) {
   if (!key) return localSummary_(parsed, provider + ':missing_key');
   if (!MODEL_NAME_RE.test(model || '')) return localSummary_(parsed, provider + ':invalid_model');
   try {
-    var req = buildAiRequest_(provider, model, key, buildAiInput_(parsed, ai.maxInputChars));
+    var req = buildAiRequest_(provider, model, key, buildAiInput_(parsed, ai.maxInputChars), { reasoningEffort: provider === 'openai' ? ai.openaiEffort : '' });
     var res = fetchJson_(req.url, req.options, { attempts: 2, baseMs: 2000 });
     if (!res.ok) {
       var kind = classifyAiHttp_(res.status, res.text || res.error);
@@ -2114,6 +2380,7 @@ function formatDriveNotification_(e, cfg) {
     L.push('<b>الصلاحيات:</b> أُضيفت ' + (e.details.added || 0) + '، أُزيلت ' + (e.details.removed || 0));
   }
   if (e.operation === 'deleted') L.push('ℹ️ البيانات من آخر حالة معروفة للملف، وقد لا يعمل الرابط.');
+  if (e.source === 'reconcile') L.push('ℹ️ رُصد هذا التغيير أثناء المطابقة الدورية لملفاتك، وقد يكون حدث في وقت سابق.');
   if (e.operation === 'access_lost') L.push('ℹ️ لم يعد الملف ظاهرًا لحسابك (حُذف نهائيًا أو أُلغيت مشاركته).');
   L.push('');
   L.push('<b>وقت التغيير:</b> ' + escapeHtml_(formatDateTime_(e.change_time || e.modified_time, cfg.tz)));
@@ -2189,12 +2456,20 @@ function telegramSend_(cfg, chatId, html, extra) {
     parse_mode: 'HTML',
     link_preview_options: { is_disabled: true },
   }, extra || {});
-  var res = telegramApi_(cfg, 'sendMessage', payload);
+  var res = telegramApi_(cfg, 'sendMessage', payload, { noRetryOnTimeout: true });
+  if (res.timeout) {
+    // Unknown whether Telegram delivered it. Counted as delivered: a missing notification is less
+    // harmful than a duplicate, and the item stays visible in /gmail, /drive and the daily digest.
+    logWarn_('telegram sendMessage timed out; counted as delivered to avoid a duplicate');
+    bumpCounter_('telegram.uncertain');
+    return { ok: true, uncertain: true, status: 0 };
+  }
   if (!res.ok && res.status === 400 && /can't parse entities|unsupported start tag|can't find end/i.test(res.text)) {
     // Formatting problem: retry once as plain text so the notification still arrives.
     delete payload.parse_mode;
     payload.text = htmlToPlain_(html);
-    res = telegramApi_(cfg, 'sendMessage', payload);
+    res = telegramApi_(cfg, 'sendMessage', payload, { noRetryOnTimeout: true });
+    if (res.timeout) return { ok: true, uncertain: true, status: 0 };
   }
   var description = res.body && res.body.description ? truncate_(redact_(res.body.description), 200) : (res.error || '');
   if (res.ok) return { ok: true, status: res.status, messageId: res.body && res.body.result && res.body.result.message_id };
@@ -2222,19 +2497,27 @@ var BOT_COMMANDS = {
  */
 function routeUpdate_(update, ownerId) {
   var u = update || {};
-  var msg = u.message || u.edited_message || null;
+  var cb = u.callback_query || null;
+  var msg = cb ? cb.message || {} : u.message || u.edited_message || null;
   if (!msg) return { action: 'ignore' };
-  var from = msg.from || {};
+  var from = (cb ? cb.from : msg.from) || {};
   var chat = msg.chat || {};
   var userId = from.id != null ? String(from.id) : '';
   var chatId = chat.id != null ? String(chat.id) : userId;
   var base = { chat_id: chatId, user_id: userId };
+  if (cb) { base.callback_id = String(cb.id || ''); base.reply_to = msg.message_id; }
   var owner = ownerId == null ? '' : String(ownerId).trim();
   var authorized = owner !== '' && userId === owner && chat.type === 'private' && chatId === owner && !from.is_bot;
-  var text = String(msg.text || '').trim();
+  var text = cb ? '' : String(msg.text || '').trim();
   if (!authorized) {
     return Object.assign(base, { action: 'unauthorized', owner_configured: owner !== '', is_start: /^\/start\b/.test(text), private: chat.type === 'private' });
   }
+  if (cb) {
+    var data = String(cb.data || '').match(/^(g|d):([A-Za-z0-9]{1,40})$/);
+    return Object.assign(base, data ? { action: data[1] === 'g' ? 'details_gmail' : 'details_drive', ref: data[2] } : { action: 'ignore_callback' });
+  }
+  var ref = text.match(/^\/(g|d)_([A-Za-z0-9]{1,40})(?:@[A-Za-z0-9_]+)?$/);
+  if (ref) return Object.assign(base, { action: ref[1] === 'g' ? 'details_gmail' : 'details_drive', ref: ref[2] });
   var cmd = text.match(/^\/([A-Za-z][A-Za-z0-9_]*)(?:@[A-Za-z0-9_]+)?(?:\s+.*)?$/);
   if (cmd) return Object.assign(base, { action: BOT_COMMANDS[cmd[1].toLowerCase()] || 'unknown' });
   return Object.assign(base, { action: BOT_COMMANDS[text] || 'unknown' });
@@ -2267,7 +2550,9 @@ function viewHelp_() {
     '/drive - آخر تغييرات Google Drive',
     '/help - هذه القائمة',
     '',
-    'ℹ️ تُقرأ الأوامر عند كل تشغيل مجدول، لذلك قد يتأخر الرد حتى عدة دقائق.',
+    'زر «ℹ️ التفاصيل» تحت كل إشعار، أو الأمر /g_… و/d_… الظاهر في القوائم، يعرض تفاصيل الرسالة أو الحدث.',
+    '',
+    'ℹ️ تُقرأ الأوامر والأزرار عند كل تشغيل مجدول، لذلك قد يتأخر الرد حتى عدة دقائق.',
   ].join('\n');
 }
 
@@ -2314,6 +2599,11 @@ function viewStatus_(cfg) {
     (ai ? (ai.ok ? ' يعمل' : ' غير متاح حاليًا (يُستخدم الملخص الاحتياطي)') : ' لم يُستخدم بعد'));
   var lastDigest = p.getProperty('state.digest.lastDay');
   L.push('🗓️ <b>آخر ملخص يومي:</b> ' + escapeHtml_(lastDigest || 'لم يُرسل بعد'));
+  if (!cfg.reconcile.enabled) L.push('🔄 <b>المطابقة اليومية:</b> معطّلة');
+  else L.push('🔄 <b>المطابقة اليومية:</b> ' + (p.getProperty(RECONCILE_KEYS.driveActive) === 'true' ? 'جارية الآن' :
+    'آخرها ' + escapeHtml_(p.getProperty(RECONCILE_KEYS.driveDay) || 'لم تتم بعد')) + ' (يوميًا ' + pad2_(cfg.reconcile.hour) + ':' + pad2_(cfg.reconcile.minute) + ')');
+  var uncertain = getJson_('state.counters', {})['telegram.uncertain'] || 0;
+  if (uncertain) L.push('🟡 <b>إشعارات غير مؤكدة الوصول (انتهت المهلة):</b> ' + uncertain);
   var errs = errorsLast24h_();
   L.push((errs ? '🟡' : '🟢') + ' <b>أخطاء آخر 24 ساعة:</b> ' + errs);
   L.push('⏱️ <b>التشغيل المجدول:</b> كل ' + cfg.pollMinutes + ' دقائق');
@@ -2333,7 +2623,8 @@ function viewToday_(cfg) {
   if (recent.length) {
     L.push('', '<b>آخر الرسائل اليوم:</b>');
     recent.slice(0, 5).forEach(function (m) {
-      L.push('• ' + escapeHtml_(formatTime_(m.t, tz)) + ' - ' + escapeHtml_(truncate_(m.f || m.e || '', 30)) + ': ' + escapeHtml_(truncate_(m.s || '', 60)));
+      L.push('• ' + escapeHtml_(formatTime_(m.t, tz)) + ' - ' + escapeHtml_(truncate_(m.f || m.e || '', 30)) + ': ' + escapeHtml_(truncate_(m.s || '', 60)) +
+        (m.id && GMAIL_REF_RE.test(m.id) ? ' /g_' + m.id : ''));
     });
   }
   return fitMessage_(L.join('\n'));
@@ -2348,6 +2639,7 @@ function viewGmail_(cfg) {
     L.push('   ' + escapeHtml_(m.f || '') + ' &lt;' + escapeHtml_(m.e || '') + '&gt;');
     L.push('   ' + escapeHtml_(formatDateTime_(m.t, cfg.tz)) + (m.a ? ' · 📎 ' + m.a : '') +
       (m.u && /^https:\/\//.test(m.u) ? ' · <a href="' + escapeHtml_(m.u) + '">فتح</a>' : ''));
+    if (m.id && GMAIL_REF_RE.test(m.id)) L.push('   ℹ️ التفاصيل: /g_' + m.id);
   });
   return fitMessage_(L.join('\n'));
 }
@@ -2361,6 +2653,7 @@ function viewDrive_(cfg) {
     L.push('   ' + escapeHtml_(operationLabel_(e.o)) + ' · ' + escapeHtml_(mimeLabel_(e.m)) + (e.p ? ' · ' + escapeHtml_(e.p) : ''));
     L.push('   ' + escapeHtml_(formatDateTime_(e.t, cfg.tz)) +
       (e.u && /^https:\/\//.test(e.u) ? ' · <a href="' + escapeHtml_(e.u) + '">فتح</a>' : ''));
+    if (e.r && DRIVE_REF_RE.test(e.r)) L.push('   ℹ️ التفاصيل: /d_' + e.r);
   });
   return fitMessage_(L.join('\n'));
 }
@@ -2373,9 +2666,22 @@ function renderReply_(route, cfg) {
     case 'today': return viewToday_(cfg);
     case 'gmail': return viewGmail_(cfg);
     case 'drive': return viewDrive_(cfg);
+    case 'details_gmail':
+    case 'details_drive': return renderDetails_(route, cfg);
     case 'unauthorized': return viewUnauthorized_(route);
     default: return '❓ لم أفهم هذا الأمر. اكتب /help لعرض الأوامر المتاحة.';
   }
+}
+
+/**
+ * Stop the button's loading indicator. With polling the query is usually older than Telegram accepts
+ * ("query is too old"), so this is best effort: one attempt, errors ignored.
+ */
+function answerCallback_(cfg, id, text) {
+  if (!id) return;
+  var payload = { callback_query_id: id };
+  if (text) { payload.text = text; payload.show_alert = false; }
+  telegramApi_(cfg, 'answerCallbackQuery', payload, { attempts: 1 });
 }
 
 /** Refuse a non-owner at most once per 10 minutes per user (no data is ever shown). */
@@ -2394,7 +2700,7 @@ function shouldAnswerStranger_(userId) {
 function telegramPoll_(cfg) {
   var p = props_();
   var offset = Number(p.getProperty('state.tg.offset') || 0);
-  var payload = { timeout: 0, limit: 50, allowed_updates: ['message', 'edited_message'] };
+  var payload = { timeout: 0, limit: 50, allowed_updates: ['message', 'edited_message', 'callback_query'] };
   if (offset) payload.offset = offset;
   var res = telegramApi_(cfg, 'getUpdates', payload);
   if (res.status === 409) {
@@ -2410,9 +2716,11 @@ function telegramPoll_(cfg) {
     p.setProperty('state.tg.offset', String(u.update_id + 1));
     var route = routeUpdate_(u, cfg.ownerId);
     if (route.action === 'ignore') continue;
+    if (route.callback_id) answerCallback_(cfg, route.callback_id, route.action === 'unauthorized' ? '⛔ غير مصرح.' : '');
+    if (route.action === 'ignore_callback') continue;
     if (route.action === 'unauthorized') {
       logWarn_('unauthorized telegram user refused', { user: hashKey_(route.user_id || '') });
-      if (route.private && shouldAnswerStranger_(route.user_id)) telegramSend_(cfg, route.chat_id, renderReply_(route, cfg));
+      if (!route.callback_id && route.private && shouldAnswerStranger_(route.user_id)) telegramSend_(cfg, route.chat_id, renderReply_(route, cfg));
       continue;
     }
     var reply;
@@ -2422,10 +2730,194 @@ function telegramPoll_(cfg) {
       logError_('command failed', { action: route.action, error: String(e && e.message) });
       reply = '⚠️ تعذر تنفيذ الأمر حاليًا بسبب خطأ داخلي. حاول مرة أخرى بعد قليل.';
     }
-    telegramSend_(cfg, cfg.ownerId, reply);
+    var extra = route.reply_to ? { reply_parameters: { message_id: route.reply_to, allow_sending_without_reply: true } } : undefined;
+    telegramSend_(cfg, cfg.ownerId, reply, extra);
     handled++;
   }
   return { updates: updates.length, handled: handled };
+}
+
+// ===== 55_details.gs =====
+/**
+ * «ℹ️ التفاصيل» button under every Gmail and Drive notification (and /g_<id>, /d_<ref> commands).
+ *
+ * Works without hosting: the button is a Telegram inline keyboard button; pressing it creates a
+ * callback_query that the scheduled run reads with getUpdates (polling), so the answer arrives on the
+ * next run (within POLL_INTERVAL_MINUTES).
+ *
+ * The details shown are kept in a BOUNDED log file "aswan-details.json" in the private appDataFolder
+ * (at most 200 emails and 200 Drive events, at most 14 days old): subject, sender, summary or snippet,
+ * extracted actions and deadlines, attachment names/sizes; for Drive the event fields. No email body.
+ * Entries are buffered during a run and written once at the end of the run.
+ * If an email is no longer in the log, its details are rebuilt from Gmail (read-only) with the LOCAL
+ * summary only: pressing the button never sends anything to an AI provider.
+ */
+
+var DETAILS_FILE = 'aswan-details.json';
+var DETAILS_KEY = 'state.details.fileId';
+var DETAILS_MAX_PER_KIND = 200;
+var DETAILS_MAX_AGE_MS = 14 * 86400000;
+var DETAILS_BUFFER_ = { g: {}, d: {} };
+var GMAIL_REF_RE = /^[A-Za-z0-9]{6,40}$/;
+var DRIVE_REF_RE = /^[0-9a-f]{16}$/;
+
+/** 16 hex characters of MD5: short reference for a Drive event (fits callback_data and /d_ commands). */
+function hex16_(str) {
+  var bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, String(str), Utilities.Charset.UTF_8);
+  return bytes.slice(0, 8).map(function (b) { return ((b < 0 ? b + 256 : b) + 0x100).toString(16).slice(1); }).join('');
+}
+
+function driveRef_(e) {
+  return hex16_(e.event_key);
+}
+
+function detailsButton_(kind, ref) {
+  return { reply_markup: { inline_keyboard: [[{ text: 'ℹ️ التفاصيل', callback_data: kind + ':' + ref }]] } };
+}
+
+function rememberGmailDetails_(parsed, summary) {
+  DETAILS_BUFFER_.g[parsed.messageId] = {
+    at: Date.now(),
+    s: truncate_(parsed.subject, 300),
+    f: truncate_(parsed.senderName || '', 120),
+    e: truncate_(parsed.senderEmail || '', 120),
+    t: parsed.receivedAt,
+    u: parsed.gmailUrl,
+    lab: (parsed.labelIds || []).slice(0, 10),
+    att: (parsed.attachments || []).slice(0, 30).map(function (a) { return { n: truncate_(a.filename, 150), m: a.mimeType, z: a.size }; }),
+    sum: {
+      src: summary.source, prov: summary.provider || null, err: summary.ai_status === 'unavailable' ? truncate_(String(summary.ai_error || ''), 60) : null,
+      topic: summary.main_topic || '', text: summary.summary || '', snip: summary.snippet || '',
+      act: (summary.required_actions || []).slice(0, 6), dl: (summary.deadlines || []).slice(0, 6),
+      resp: !!summary.requires_response, imp: summary.importance || 'normal',
+    },
+  };
+}
+
+function rememberDriveDetails_(e) {
+  DETAILS_BUFFER_.d[driveRef_(e)] = {
+    at: Date.now(),
+    id: e.file_id, n: truncate_(e.file_name || '', 300), o: e.operation, m: e.mime_type,
+    p: e.folder_path || '', pp: e.previous_folder_path || '', pn: e.previous_name || '',
+    a: e.actor_name || '', ae: e.actor_email || '', mt: e.modified_time, ct: e.change_time,
+    u: e.web_view_link, src: e.source || 'changes', det: e.details || null,
+  };
+}
+
+function pruneKind_(map) {
+  var cutoff = Date.now() - DETAILS_MAX_AGE_MS;
+  var keys = Object.keys(map).filter(function (k) { return map[k] && map[k].at >= cutoff; })
+    .sort(function (a, b) { return map[b].at - map[a].at; }).slice(0, DETAILS_MAX_PER_KIND);
+  var out = {};
+  keys.forEach(function (k) { out[k] = map[k]; });
+  return out;
+}
+
+/** Write buffered entries (one read + one write per run, only when there is something new). Never throws. */
+function flushDetails_() {
+  var g = Object.keys(DETAILS_BUFFER_.g).length;
+  var d = Object.keys(DETAILS_BUFFER_.d).length;
+  if (!g && !d) return 0;
+  try {
+    var file = appDataLoad_(DETAILS_FILE, DETAILS_KEY) || { v: 1, g: {}, d: {} };
+    file.g = pruneKind_(Object.assign(file.g || {}, DETAILS_BUFFER_.g));
+    file.d = pruneKind_(Object.assign(file.d || {}, DETAILS_BUFFER_.d));
+    appDataSave_(DETAILS_FILE, DETAILS_KEY, file);
+    DETAILS_BUFFER_ = { g: {}, d: {} };
+    return g + d;
+  } catch (e) {
+    if (e instanceof QuotaError) throw e;
+    logWarn_('details log not saved (details for these items may be unavailable)', { error: String(e && e.message) });
+    return 0;
+  }
+}
+
+function lookupDetails_(kind, ref) {
+  if (DETAILS_BUFFER_[kind][ref]) return DETAILS_BUFFER_[kind][ref];
+  var file = appDataLoad_(DETAILS_FILE, DETAILS_KEY);
+  return file && file[kind] ? file[kind][ref] || null : null;
+}
+
+/** Rebuild email details from Gmail when the log no longer has them (local summary only, no AI). */
+function gmailDetailsFallback_(id, cfg) {
+  var msg;
+  try {
+    msg = withRetry_(function () { return Gmail.Users.Messages.get('me', id, { format: 'full' }); }, 'gmail.messages.get');
+  } catch (e) {
+    if (e.kind === 'not_found') return null;
+    throw e;
+  }
+  var parsed = parseMessage_(msg, { bodyMaxChars: cfg.ai.maxInputChars, accountIndex: cfg.gmail.accountIndex });
+  var summary = localSummary_(parsed, 'details');
+  summary.ai_status = 'local';
+  rememberGmailDetails_(parsed, summary);
+  var entry = DETAILS_BUFFER_.g[id];
+  delete DETAILS_BUFFER_.g[id]; // shown once; not added to the log
+  return entry;
+}
+
+var LABEL_NAMES = {
+  INBOX: 'البريد الوارد', IMPORTANT: 'مهم', STARRED: 'مميز بنجمة', UNREAD: 'غير مقروء', SPAM: 'غير مرغوب',
+  TRASH: 'المهملات', CATEGORY_PERSONAL: 'شخصي', CATEGORY_SOCIAL: 'اجتماعي', CATEGORY_PROMOTIONS: 'عروض',
+  CATEGORY_UPDATES: 'تحديثات', CATEGORY_FORUMS: 'منتديات', SENT: 'المرسل',
+};
+
+function viewGmailDetails_(m, id, cfg) {
+  if (!m) return '⚠️ لم يتم العثور على هذه الرسالة (ربما حُذفت).';
+  var s = m.sum || {};
+  var L = ['📧 <b>تفاصيل الرسالة</b>', ''];
+  L.push('<b>الموضوع:</b> ' + escapeHtml_(m.s || ''));
+  L.push('<b>المرسل:</b> ' + escapeHtml_(m.f || '') + ' &lt;' + escapeHtml_(m.e || '') + '&gt;');
+  L.push('<b>تاريخ الاستلام:</b> ' + escapeHtml_(formatDateTime_(m.t, cfg.tz)));
+  var labels = (m.lab || []).map(function (l) { return LABEL_NAMES[l]; }).filter(Boolean);
+  if (labels.length) L.push('<b>التصنيفات:</b> ' + escapeHtml_(labels.join('، ')));
+  L.push('<b>الأهمية:</b> ' + (s.imp === 'high' ? '🔴 مهمة' : s.imp === 'low' ? 'منخفضة' : 'عادية'));
+  if (s.topic) L.push('<b>الموضوع الرئيسي:</b> ' + escapeHtml_(s.topic));
+  if (s.text) L.push('', '<b>الملخص:</b>', escapeHtml_(s.text));
+  else if (s.snip) L.push('', '<b>مقتطف:</b>', '<i>' + escapeHtml_(s.snip) + '</i>');
+  var auto = s.src === 'local' ? ' <i>(استخراج تلقائي)</i>' : '';
+  if ((s.act || []).length) L.push('', '<b>الطلبات والإجراءات:</b>' + auto, bulletList_(s.act, 6));
+  if ((s.dl || []).length) L.push('', '<b>⏰ المواعيد النهائية:</b>' + auto, datedList_(s.dl, 6));
+  if (s.resp) L.push('', '↩️ قد تتطلب ردًا.');
+  L.push('', '<b>المرفقات (' + (m.att || []).length + '):</b>');
+  (m.att || []).forEach(function (a) {
+    L.push('• ' + escapeHtml_(a.n) + ' <i>(' + escapeHtml_(mimeLabel_(a.m)) + (a.z ? '، ' + Math.max(1, Math.ceil(a.z / 1024)) + ' KB' : '') + ')</i>');
+  });
+  L.push('ℹ️ لا يتم فتح المرفقات أو تنزيلها.');
+  L.push('', '<b>مصدر الملخص:</b> ' + (s.src === 'ai' ? 'الذكاء الاصطناعي (' + escapeHtml_(s.prov === 'openai' ? 'OpenAI' : 'Google Gemini') + ')' : 'استخراج محلي بدون ذكاء اصطناعي'));
+  L.push('<b>معرّف الرسالة:</b> <code>' + escapeHtml_(id) + '</code>');
+  L.push(linkHtml_(m.u, 'فتح الرسالة في Gmail'));
+  return fitMessage_(L.join('\n'));
+}
+
+function viewDriveDetails_(e, cfg) {
+  if (!e) return '⚠️ لم تعد تفاصيل هذا الحدث متاحة (يُحتفظ بآخر ' + DETAILS_MAX_PER_KIND + ' حدث لمدة 14 يومًا).';
+  var L = ['📁 <b>تفاصيل حدث Google Drive</b>', ''];
+  L.push('<b>اسم الملف:</b> ' + escapeHtml_(e.n));
+  L.push('<b>معرّف الملف:</b> <code>' + escapeHtml_(e.id) + '</code>');
+  L.push('<b>العملية:</b> ' + escapeHtml_(operationLabel_(e.o)));
+  L.push('<b>نوع الملف:</b> ' + escapeHtml_(mimeLabel_(e.m)) + ' (<code>' + escapeHtml_(e.m || '') + '</code>)');
+  L.push('<b>المسار:</b> ' + escapeHtml_(e.p || 'غير معروف'));
+  if (e.pn) L.push('<b>الاسم السابق:</b> ' + escapeHtml_(e.pn));
+  if (e.pp) L.push('<b>المسار السابق:</b> ' + escapeHtml_(e.pp));
+  if (e.a || e.ae) L.push('<b>آخر تعديل بواسطة:</b> ' + escapeHtml_(e.a || '') + (e.ae ? ' (' + escapeHtml_(e.ae) + ')' : ''));
+  if (e.det && (e.det.added || e.det.removed)) L.push('<b>الصلاحيات:</b> أُضيفت ' + (e.det.added || 0) + '، أُزيلت ' + (e.det.removed || 0));
+  L.push('<b>وقت التعديل:</b> ' + escapeHtml_(formatDateTime_(e.mt, cfg.tz)));
+  L.push('<b>وقت الرصد:</b> ' + escapeHtml_(formatDateTime_(e.ct, cfg.tz)));
+  L.push('<b>المصدر:</b> ' + (e.src === 'reconcile' ? 'المطابقة الدورية' : 'سجل التغييرات (Changes API)'));
+  L.push(linkHtml_(e.u, 'فتح الملف على Google Drive'));
+  return fitMessage_(L.join('\n'));
+}
+
+/** Render the details reply for an authorized request. */
+function renderDetails_(route, cfg) {
+  if (route.action === 'details_gmail') {
+    if (!GMAIL_REF_RE.test(route.ref || '')) return '⚠️ مرجع غير صالح.';
+    var m = lookupDetails_('g', route.ref) || gmailDetailsFallback_(route.ref, cfg);
+    return viewGmailDetails_(m, route.ref, cfg);
+  }
+  if (!DRIVE_REF_RE.test(route.ref || '')) return '⚠️ مرجع غير صالح.';
+  return viewDriveDetails_(lookupDetails_('d', route.ref), cfg);
 }
 
 // ===== 60_stats.gs =====
@@ -2499,7 +2991,7 @@ function gmailStatsUpdate_(parsed, summary, cfg) {
   });
   var recent = pushBounded_(getJson_('recent.gmail', []), [{
     s: truncate_(parsed.subject, 80), f: truncate_(parsed.senderName || '', 40), e: truncate_(parsed.senderEmail || '', 60),
-    t: parsed.receivedAt, i: important ? 1 : 0, a: parsed.attachmentCount || 0, u: parsed.gmailUrl,
+    t: parsed.receivedAt, i: important ? 1 : 0, a: parsed.attachmentCount || 0, u: parsed.gmailUrl, id: parsed.messageId,
   }], LIMITS.RECENT_MAX);
   return { 'stats.day': day, 'stats.digest': fitDigest_(dg), 'recent.gmail': recent };
 }
@@ -2513,7 +3005,7 @@ function driveStatsUpdate_(events, cfg) {
     var b = driveBucket_(e.operation);
     [day, dg].forEach(function (s) { s.d.total++; s.d[b]++; });
     if ((dg.driveTop || []).length < 8 && e.operation !== 'modified') dg.driveTop.push({ n: truncate_(e.file_name || '', 60), o: e.operation });
-    recentItems.push({ n: truncate_(e.file_name || '', 70), o: e.operation, m: e.mime_type, t: e.change_time || e.modified_time, p: truncate_(e.folder_path || '', 60), u: e.web_view_link });
+    recentItems.push({ n: truncate_(e.file_name || '', 70), o: e.operation, m: e.mime_type, t: e.change_time || e.modified_time, p: truncate_(e.folder_path || '', 60), u: e.web_view_link, r: driveRef_(e) });
   });
   var recent = pushBounded_(getJson_('recent.drive', []), recentItems.slice(-LIMITS.RECENT_MAX), LIMITS.RECENT_MAX);
   return { 'stats.day': day, 'stats.digest': fitDigest_(dg), 'recent.drive': recent };
@@ -2702,6 +3194,8 @@ function tick() {
       if (!(e instanceof QuotaError)) throw e;
       recordFailure_('system', e);
       report.quota = 'exhausted';
+    } finally {
+      try { report.details = flushDetails_(); } catch (e3) { report.details = 'not_saved'; }
     }
     return 'ok';
   }, 1000);
@@ -2760,6 +3254,8 @@ function skipBacklogAndResumeFromNow() {
       var token = withRetry_(function () { return Drive.Changes.getStartPageToken({ supportsAllDrives: false }); }, 'drive.startPageToken');
       state.token = String(token.startPageToken);
       state.pending = [];
+      state.rec = null;
+      state.recDay = dateKey_(new Date(), getConfig_().tz);
       saveDriveState_(state);
     } else {
       driveInit_();

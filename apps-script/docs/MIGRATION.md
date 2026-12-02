@@ -4,7 +4,9 @@
 
 فُحص المستودع على `main` (الدمج `f2021e7`، PR #1): الكود في `src/` (المنطق الفعلي المختبر)، مولّد الـ workflows `scripts/build-workflows.js` والـ 8 workflows الناتجة، مخطط ودوال PostgreSQL في `database/migrations/`، الوثائق في `docs/`، والاختبارات (`tests/unit`، `tests/workflows`، `tests/db`، `tests/e2e`) وتقرير الاختبارات `reports/test-report.md`.
 
-لم يُعتبر أي شيء منفذًا لمجرد وجود ملف: كل وظيفة في الجدول أدناه رُبطت بالدالة التي تنفذها فعلًا في النسخة القديمة وبالاختبار الذي يغطيها. ملاحظة: النسخة القديمة أيضًا **لم تُختبر مع الخدمات الحقيقية** (حسب تقريرها: «No real Google, Gemini, OpenAI or Telegram API calls were made»).
+لم يُعتبر أي شيء منفذًا لمجرد وجود ملف: كل وظيفة في الجدول أدناه رُبطت بالدالة التي تنفذها فعلًا في النسخة القديمة وبالاختبار الذي يغطيها.
+
+**مراجعة ما قبل الدمج (2 ديسمبر 2026):** لم تُعتبر الوظيفة مكتملة لمجرد وجود اختبار لها. لكل صف قُرئ كود النسختين ومُسح المسار الفعلي (من المشغّل إلى رسالة Telegram)، وجُرّب على المحاكاة سيناريو الفشل المقابل، ولأهم الضمانات (التفويض، منع التكرار، عدم استدعاء AI، المطابقة) عُطّل الكود عمدًا للتأكد أن الاختبار يفشل فعلًا. نتيجة المراجعة: نُقل الصفان 20 و23 (كانا ⛔)، وأصبح الصف 19 مكتملًا، وأُضيف الصف 36، وأُصلحت مشكلتان لم تغطهما الاختبارات: رسالة Gmail لا يمكن تحليلها كانت تسد القائمة، وانتهاء مهلة Telegram كان يُعاد تلقائيًا فقد يكرر الإشعار. ملاحظة: النسخة القديمة أيضًا **لم تُختبر مع الخدمات الحقيقية** (حسب تقريرها: «No real Google, Gemini, OpenAI or Telegram API calls were made»).
 
 ## 2. ما تغيّر جذريًا ولماذا
 
@@ -42,16 +44,16 @@
 | 16 | تجميع الدفعات الكبيرة | WF 02 burst | `formatDriveBurst_` | drive: 1,250 changes | ✅ |
 | 17 | تهدئة تعديلات Docs | `modify_cooldown_minutes` | `applyCooldown_` | drive: cooldown | ✅ |
 | 18 | استبعاد Shared Drives | `includeItemsFromAllDrives=false` | `CHANGE_LIST_ARGS` + فلترة `driveId` | drive: Shared Drive filter | ✅ |
-| 19 | رمز صفحة Drive غير صالح | WF 08 `recover_drive` + مطابقة كاملة | بداية جديدة من الآن + تنبيه المالك | drive: invalid token | 🟡 لا تُقارن القائمة الكاملة بالقديمة (توفير للحصة) |
-| 20 | مطابقة دورية يومية 03:30 | WF 08 reconcile | غير موجودة | — | ⛔ Changes API مع حفظ الرمز ذريًا لا يفقد أحداثًا؛ المطابقة الكاملة مكلفة على الحصة |
+| 19 | رمز صفحة Drive غير صالح | WF 08 `recover_drive` + مطابقة كاملة | `driveTokenReset_`: رمز جديد، اللقطات تبقى، مطابقة كاملة فورية + تنبيه | reconcile: rejected page token؛ drive: invalid token | ✅ (كان 🟡 في المراجعة الأولى) |
+| 20 | مطابقة دورية يومية 03:30 (Drive + Gmail 48 ساعة) | WF 08 reconcile | `22_drive_reconcile.gs`: `driveReconcileStep_` (قائمة كاملة ← تحقق من الغائب بـ files.get) و`gmailReconcile_`؛ قابلة للاستئناف؛ `DAILY_RECONCILE_TIME` | reconcile ×9 | ✅ مع فرقين: الحذف يُؤكَّد بـ 404 قبل الإشعار؛ Gmail يتوقف إن تجاوزت النافذة 150 رسالة. حذف البيانات القديمة (`purge_old`) غير لازم |
 | 21 | البوت: مالك واحد، رفض الغرباء بمعدل محدود | WF 07، `src/telegram/router.js` | `50_telegram.gs` `routeUpdate_`، `shouldAnswerStranger_` | telegram ×11 | ✅ |
 | 22 | الأوامر `/start /status /today /gmail /drive /help` + أسماء عربية | `views.js` | `viewStart_`…`viewDrive_` | telegram: every command | ✅ |
-| 23 | زر «التفاصيل» وأوامر `/g_<id>` `/d_<id>` | WF 07 callback | غير موجود؛ القوائم تحتوي روابط مباشرة | — | ⛔ يتطلب تخزين تفاصيل كل حدث (ممنوع تخزين التاريخ الكامل في Properties) |
+| 23 | زر «التفاصيل» وأوامر `/g_<id>` `/d_<id>` | WF 07 callback | `55_details.gs`: زر inline، `callback_query` عبر Polling، سجل محدود في appDataFolder (200 لكل نوع، 14 يومًا)، إعادة بناء تفاصيل Gmail من Gmail محليًا | details ×11 | ✅ الرد خلال دقائق وليس فورًا؛ تفاصيل Drive الأقدم من 14 يومًا غير متاحة؛ لا زر على الرسالة المجمّعة |
 | 24 | استقبال الأوامر عبر Webhook موثق بـ secret token | WF 07 | Polling بـ `getUpdates` بدون رابط عام | telegram: offset، 409 | 🟡 أكثر أمانًا، والرد خلال دقائق |
 | 25 | إعادة المحاولة ومعالجة أخطاء Telegram | WF 04 dispatcher | `fetchJson_` (429 retry_after، 5xx) + نص عادي عند خطأ HTML | telegram: 429 | ✅ |
 | 26 | الملخص اليومي 21:00 القاهرة، مرة واحدة | WF 05، `dailyDue` | `61_digest.gs` `digestDue_` + علامة in-flight | digest ×8 | ✅ (+ إرسال متأخر إذا فات) |
 | 27 | تنبيهات الأخطاء بالعربية مع تقليل التكرار | WF 06، `errors.js` | `recordFailure_` (بعد 3 مرات، مرة كل 6 ساعات) + رسالة تعافي | runtime: alerts | ✅ |
-| 28 | فحص صحة دوري (تراكم الطوابير) | WF 06 health_check | `/status` يعرض الطوابير والأخطاء؛ التنبيه عبر الفشل المتكرر | telegram: status | 🟡 |
+| 28 | فحص صحة دوري (تراكم الطوابير) | WF 06 health_check | `/status` يعرض الطوابير والأخطاء والمطابقة والإشعارات غير المؤكدة؛ التنبيه بعد 3 إخفاقات متتالية؛ رسالة لا يمكن تحليلها لا تسد القائمة | telegram: status؛ runtime: alerts؛ gmail: unparsable | 🟡 لا يمكن لـ Apps Script التنبيه إذا لم يعمل أصلًا (مشغّل محذوف أو حصة منتهية طوال اليوم)، بينما كان WF 06 منفصلًا |
 | 29 | إخفاء الأسرار من الأخطاء | `redact` | `redact_` (+ مفاتيح Gemini `AIza`) | runtime: redacted، ai: keys | ✅ |
 | 30 | فحص الأسرار في CI | `scripts/secret-scan.js` | نفس الأداة + اختبار للمجلد الجديد + CI مستقل | repository: secrets | ✅ |
 | 31 | النسخ الاحتياطي والاستعادة (pg_dump) | `scripts/backup.sh` | لا يلزم؛ الحالة قابلة لإعادة البناء | — | 🟡 انظر OPERATIONS |
@@ -59,6 +61,7 @@
 | 33 | حقول AI الإضافية (`important_info`، `important_dates`، `response_requests`) | `SUMMARY_SCHEMA` | حُذفت من المخطط (تظهر الإجراءات والمواعيد وطلب الرد فقط) | ai: validate | 🟡 مخرجات أقصر = تكلفة أقل؛ المطلوب الجديد لا يحتاجها |
 | 34 | منع تشغيلين متزامنين | أقفال PostgreSQL | `LockService` | runtime: lock ×3 | ✅ |
 | 35 | حدود التنفيذ والحصص | غير مطلوب في n8n | `hasTime_`، `QuotaError`، دفعات محدودة | runtime: budget، quota | ✅ جديد |
+| 36 | إعادة إرسال الإشعارات الفاشلة | WF 04 `delivery_retry_candidates` | العنصر يبقى في القائمة حتى يؤكد Telegram الاستلام؛ انتهاء المهلة يُعد «غير مؤكد» ولا يُعاد | runtime: timeout، network down | ✅ (المهلة الملتبسة: فقد محتمل بدل تكرار، موثق) |
 
 ## 4. خطوات الترحيل الموصى بها
 

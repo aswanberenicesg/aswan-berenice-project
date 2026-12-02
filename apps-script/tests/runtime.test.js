@@ -158,3 +158,27 @@ test('uninstall removes the trigger; setup again keeps cursors (nothing re-sent)
   w.run('tick()');
   assert.equal(w.sentTexts().filter((t) => t.includes('only once')).length, 1);
 });
+
+test('Telegram timeout after delivery: not retried, not re-sent next run (no duplicate), counted as uncertain', () => {
+  const w = ready();
+  w.gmail.deliver(gmailMessage({ subject: 'Timeout case', text: 'x' }));
+  w.telegram.calls.length = 0;
+  w.telegram.timeoutAfterDelivery = 1;
+  w.run('tick()');
+  w.clock.advance(300000);
+  w.run('tick()');
+  assert.equal(w.sentTexts().filter((t) => t.includes('Timeout case')).length, 1, 'delivered exactly once');
+  assert.equal(w.telegram.calls.filter((c) => c.method === 'sendMessage').length, 1, 'no automatic retry of an ambiguous send');
+  assert.equal(JSON.parse(w.props['state.counters'])['telegram.uncertain'], 1);
+});
+
+test('Telegram unreachable (definite network failure): kept queued and delivered on a later run', () => {
+  const w = ready();
+  w.gmail.deliver(gmailMessage({ subject: 'Network down case', text: 'x' }));
+  w.networkDown = true;
+  w.run('tick()');
+  w.networkDown = false;
+  w.clock.advance(300000);
+  w.run('tick()');
+  assert.equal(w.sentTexts().filter((t) => t.includes('Network down case')).length, 1);
+});

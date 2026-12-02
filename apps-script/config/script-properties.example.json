@@ -7,6 +7,7 @@
   "GEMINI_MODEL": "gemini-3.5-flash-lite",
   "OPENAI_API_KEY": "",
   "OPENAI_MODEL": "gpt-6-luna",
+  "OPENAI_REASONING_EFFORT": "low",
   "AI_MAX_INPUT_CHARS": "12000",
   "TIMEZONE": "Africa/Cairo",
   "DAILY_DIGEST_HOUR": "21",
@@ -19,5 +20,6 @@
   "SHOW_EMAIL_SNIPPET": "true",
   "DRIVE_BURST_THRESHOLD": "15",
   "DRIVE_MODIFY_COOLDOWN_MINUTES": "10",
+  "DAILY_RECONCILE_TIME": "03:30",
   "ALERT_AFTER_FAILURES": "3"
 }

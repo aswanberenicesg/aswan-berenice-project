@@ -79,7 +79,7 @@ function geminiSchema_(schema) {
 }
 
 /** Build the HTTP request for the selected provider only. */
-function buildAiRequest_(provider, model, key, input) {
+function buildAiRequest_(provider, model, key, input, opts) {
   if (provider === 'gemini') {
     return {
       url: AI_ENDPOINTS.gemini + '/v1beta/models/' + encodeURIComponent(model) + ':generateContent',
@@ -107,12 +107,13 @@ function buildAiRequest_(provider, model, key, input) {
         method: 'post',
         contentType: 'application/json',
         headers: { Authorization: 'Bearer ' + key },
-        payload: JSON.stringify({
+        payload: JSON.stringify(Object.assign({
           model: model,
-          max_completion_tokens: 2000,
+          // Reasoning tokens count toward this limit, hence more room than the summary itself needs.
+          max_completion_tokens: 4000,
           response_format: { type: 'json_schema', json_schema: { name: 'email_summary', strict: true, schema: AI_SUMMARY_SCHEMA } },
           messages: [{ role: 'system', content: input.system }, { role: 'user', content: input.user }],
-        }),
+        }, opts && opts.reasoningEffort ? { reasoning_effort: opts.reasoningEffort } : {})),
       },
     };
   }
@@ -252,7 +253,7 @@ function summarizeEmail_(parsed, cfg) {
   if (!key) return localSummary_(parsed, provider + ':missing_key');
   if (!MODEL_NAME_RE.test(model || '')) return localSummary_(parsed, provider + ':invalid_model');
   try {
-    var req = buildAiRequest_(provider, model, key, buildAiInput_(parsed, ai.maxInputChars));
+    var req = buildAiRequest_(provider, model, key, buildAiInput_(parsed, ai.maxInputChars), { reasoningEffort: provider === 'openai' ? ai.openaiEffort : '' });
     var res = fetchJson_(req.url, req.options, { attempts: 2, baseMs: 2000 });
     if (!res.ok) {
       var kind = classifyAiHttp_(res.status, res.text || res.error);

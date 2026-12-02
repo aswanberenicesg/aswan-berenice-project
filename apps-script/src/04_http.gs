@@ -78,6 +78,9 @@ function fetchJson_(url, options, opts) {
       var msg = String(e && e.message ? e.message : e);
       if (isQuotaMessage_(msg)) throw new QuotaError(msg);
       last = { ok: false, status: 0, body: null, text: '', error: 'network: ' + truncate_(redact_(msg), 200) };
+      // A timeout may happen AFTER the server acted (e.g. Telegram delivered the message): callers
+      // that must not repeat a side effect ask for no retry and get timeout=true.
+      if (o.noRetryOnTimeout && /timeout|timed out/i.test(msg)) { last.timeout = true; return last; }
       if (attempt < o.attempts - 1 && hasTime_(20000)) { Utilities.sleep(backoffMs_(attempt, o)); continue; }
       return last;
     }

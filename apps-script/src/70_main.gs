@@ -111,6 +111,8 @@ function tick() {
       if (!(e instanceof QuotaError)) throw e;
       recordFailure_('system', e);
       report.quota = 'exhausted';
+    } finally {
+      try { report.details = flushDetails_(); } catch (e3) { report.details = 'not_saved'; }
     }
     return 'ok';
   }, 1000);
@@ -169,6 +171,8 @@ function skipBacklogAndResumeFromNow() {
       var token = withRetry_(function () { return Drive.Changes.getStartPageToken({ supportsAllDrives: false }); }, 'drive.startPageToken');
       state.token = String(token.startPageToken);
       state.pending = [];
+      state.rec = null;
+      state.recDay = dateKey_(new Date(), getConfig_().tz);
       saveDriveState_(state);
     } else {
       driveInit_();

@@ -35,12 +35,20 @@ function telegramSend_(cfg, chatId, html, extra) {
     parse_mode: 'HTML',
     link_preview_options: { is_disabled: true },
   }, extra || {});
-  var res = telegramApi_(cfg, 'sendMessage', payload);
+  var res = telegramApi_(cfg, 'sendMessage', payload, { noRetryOnTimeout: true });
+  if (res.timeout) {
+    // Unknown whether Telegram delivered it. Counted as delivered: a missing notification is less
+    // harmful than a duplicate, and the item stays visible in /gmail, /drive and the daily digest.
+    logWarn_('telegram sendMessage timed out; counted as delivered to avoid a duplicate');
+    bumpCounter_('telegram.uncertain');
+    return { ok: true, uncertain: true, status: 0 };
+  }
   if (!res.ok && res.status === 400 && /can't parse entities|unsupported start tag|can't find end/i.test(res.text)) {
     // Formatting problem: retry once as plain text so the notification still arrives.
     delete payload.parse_mode;
     payload.text = htmlToPlain_(html);
-    res = telegramApi_(cfg, 'sendMessage', payload);
+    res = telegramApi_(cfg, 'sendMessage', payload, { noRetryOnTimeout: true });
+    if (res.timeout) return { ok: true, uncertain: true, status: 0 };
   }
   var description = res.body && res.body.description ? truncate_(redact_(res.body.description), 200) : (res.error || '');
   if (res.ok) return { ok: true, status: res.status, messageId: res.body && res.body.result && res.body.result.message_id };
@@ -68,19 +76,27 @@ var BOT_COMMANDS = {
  */
 function routeUpdate_(update, ownerId) {
   var u = update || {};
-  var msg = u.message || u.edited_message || null;
+  var cb = u.callback_query || null;
+  var msg = cb ? cb.message || {} : u.message || u.edited_message || null;
   if (!msg) return { action: 'ignore' };
-  var from = msg.from || {};
+  var from = (cb ? cb.from : msg.from) || {};
   var chat = msg.chat || {};
   var userId = from.id != null ? String(from.id) : '';
   var chatId = chat.id != null ? String(chat.id) : userId;
   var base = { chat_id: chatId, user_id: userId };
+  if (cb) { base.callback_id = String(cb.id || ''); base.reply_to = msg.message_id; }
   var owner = ownerId == null ? '' : String(ownerId).trim();
   var authorized = owner !== '' && userId === owner && chat.type === 'private' && chatId === owner && !from.is_bot;
-  var text = String(msg.text || '').trim();
+  var text = cb ? '' : String(msg.text || '').trim();
   if (!authorized) {
     return Object.assign(base, { action: 'unauthorized', owner_configured: owner !== '', is_start: /^\/start\b/.test(text), private: chat.type === 'private' });
   }
+  if (cb) {
+    var data = String(cb.data || '').match(/^(g|d):([A-Za-z0-9]{1,40})$/);
+    return Object.assign(base, data ? { action: data[1] === 'g' ? 'details_gmail' : 'details_drive', ref: data[2] } : { action: 'ignore_callback' });
+  }
+  var ref = text.match(/^\/(g|d)_([A-Za-z0-9]{1,40})(?:@[A-Za-z0-9_]+)?$/);
+  if (ref) return Object.assign(base, { action: ref[1] === 'g' ? 'details_gmail' : 'details_drive', ref: ref[2] });
   var cmd = text.match(/^\/([A-Za-z][A-Za-z0-9_]*)(?:@[A-Za-z0-9_]+)?(?:\s+.*)?$/);
   if (cmd) return Object.assign(base, { action: BOT_COMMANDS[cmd[1].toLowerCase()] || 'unknown' });
   return Object.assign(base, { action: BOT_COMMANDS[text] || 'unknown' });
@@ -113,7 +129,9 @@ function viewHelp_() {
     '/drive - آخر تغييرات Google Drive',
     '/help - هذه القائمة',
     '',
-    'ℹ️ تُقرأ الأوامر عند كل تشغيل مجدول، لذلك قد يتأخر الرد حتى عدة دقائق.',
+    'زر «ℹ️ التفاصيل» تحت كل إشعار، أو الأمر /g_… و/d_… الظاهر في القوائم، يعرض تفاصيل الرسالة أو الحدث.',
+    '',
+    'ℹ️ تُقرأ الأوامر والأزرار عند كل تشغيل مجدول، لذلك قد يتأخر الرد حتى عدة دقائق.',
   ].join('\n');
 }
 
@@ -160,6 +178,11 @@ function viewStatus_(cfg) {
     (ai ? (ai.ok ? ' يعمل' : ' غير متاح حاليًا (يُستخدم الملخص الاحتياطي)') : ' لم يُستخدم بعد'));
   var lastDigest = p.getProperty('state.digest.lastDay');
   L.push('🗓️ <b>آخر ملخص يومي:</b> ' + escapeHtml_(lastDigest || 'لم يُرسل بعد'));
+  if (!cfg.reconcile.enabled) L.push('🔄 <b>المطابقة اليومية:</b> معطّلة');
+  else L.push('🔄 <b>المطابقة اليومية:</b> ' + (p.getProperty(RECONCILE_KEYS.driveActive) === 'true' ? 'جارية الآن' :
+    'آخرها ' + escapeHtml_(p.getProperty(RECONCILE_KEYS.driveDay) || 'لم تتم بعد')) + ' (يوميًا ' + pad2_(cfg.reconcile.hour) + ':' + pad2_(cfg.reconcile.minute) + ')');
+  var uncertain = getJson_('state.counters', {})['telegram.uncertain'] || 0;
+  if (uncertain) L.push('🟡 <b>إشعارات غير مؤكدة الوصول (انتهت المهلة):</b> ' + uncertain);
   var errs = errorsLast24h_();
   L.push((errs ? '🟡' : '🟢') + ' <b>أخطاء آخر 24 ساعة:</b> ' + errs);
   L.push('⏱️ <b>التشغيل المجدول:</b> كل ' + cfg.pollMinutes + ' دقائق');
@@ -179,7 +202,8 @@ function viewToday_(cfg) {
   if (recent.length) {
     L.push('', '<b>آخر الرسائل اليوم:</b>');
     recent.slice(0, 5).forEach(function (m) {
-      L.push('• ' + escapeHtml_(formatTime_(m.t, tz)) + ' - ' + escapeHtml_(truncate_(m.f || m.e || '', 30)) + ': ' + escapeHtml_(truncate_(m.s || '', 60)));
+      L.push('• ' + escapeHtml_(formatTime_(m.t, tz)) + ' - ' + escapeHtml_(truncate_(m.f || m.e || '', 30)) + ': ' + escapeHtml_(truncate_(m.s || '', 60)) +
+        (m.id && GMAIL_REF_RE.test(m.id) ? ' /g_' + m.id : ''));
     });
   }
   return fitMessage_(L.join('\n'));
@@ -194,6 +218,7 @@ function viewGmail_(cfg) {
     L.push('   ' + escapeHtml_(m.f || '') + ' &lt;' + escapeHtml_(m.e || '') + '&gt;');
     L.push('   ' + escapeHtml_(formatDateTime_(m.t, cfg.tz)) + (m.a ? ' · 📎 ' + m.a : '') +
       (m.u && /^https:\/\//.test(m.u) ? ' · <a href="' + escapeHtml_(m.u) + '">فتح</a>' : ''));
+    if (m.id && GMAIL_REF_RE.test(m.id)) L.push('   ℹ️ التفاصيل: /g_' + m.id);
   });
   return fitMessage_(L.join('\n'));
 }
@@ -207,6 +232,7 @@ function viewDrive_(cfg) {
     L.push('   ' + escapeHtml_(operationLabel_(e.o)) + ' · ' + escapeHtml_(mimeLabel_(e.m)) + (e.p ? ' · ' + escapeHtml_(e.p) : ''));
     L.push('   ' + escapeHtml_(formatDateTime_(e.t, cfg.tz)) +
       (e.u && /^https:\/\//.test(e.u) ? ' · <a href="' + escapeHtml_(e.u) + '">فتح</a>' : ''));
+    if (e.r && DRIVE_REF_RE.test(e.r)) L.push('   ℹ️ التفاصيل: /d_' + e.r);
   });
   return fitMessage_(L.join('\n'));
 }
@@ -219,9 +245,22 @@ function renderReply_(route, cfg) {
     case 'today': return viewToday_(cfg);
     case 'gmail': return viewGmail_(cfg);
     case 'drive': return viewDrive_(cfg);
+    case 'details_gmail':
+    case 'details_drive': return renderDetails_(route, cfg);
     case 'unauthorized': return viewUnauthorized_(route);
     default: return '❓ لم أفهم هذا الأمر. اكتب /help لعرض الأوامر المتاحة.';
   }
+}
+
+/**
+ * Stop the button's loading indicator. With polling the query is usually older than Telegram accepts
+ * ("query is too old"), so this is best effort: one attempt, errors ignored.
+ */
+function answerCallback_(cfg, id, text) {
+  if (!id) return;
+  var payload = { callback_query_id: id };
+  if (text) { payload.text = text; payload.show_alert = false; }
+  telegramApi_(cfg, 'answerCallbackQuery', payload, { attempts: 1 });
 }
 
 /** Refuse a non-owner at most once per 10 minutes per user (no data is ever shown). */
@@ -240,7 +279,7 @@ function shouldAnswerStranger_(userId) {
 function telegramPoll_(cfg) {
   var p = props_();
   var offset = Number(p.getProperty('state.tg.offset') || 0);
-  var payload = { timeout: 0, limit: 50, allowed_updates: ['message', 'edited_message'] };
+  var payload = { timeout: 0, limit: 50, allowed_updates: ['message', 'edited_message', 'callback_query'] };
   if (offset) payload.offset = offset;
   var res = telegramApi_(cfg, 'getUpdates', payload);
   if (res.status === 409) {
@@ -256,9 +295,11 @@ function telegramPoll_(cfg) {
     p.setProperty('state.tg.offset', String(u.update_id + 1));
     var route = routeUpdate_(u, cfg.ownerId);
     if (route.action === 'ignore') continue;
+    if (route.callback_id) answerCallback_(cfg, route.callback_id, route.action === 'unauthorized' ? '⛔ غير مصرح.' : '');
+    if (route.action === 'ignore_callback') continue;
     if (route.action === 'unauthorized') {
       logWarn_('unauthorized telegram user refused', { user: hashKey_(route.user_id || '') });
-      if (route.private && shouldAnswerStranger_(route.user_id)) telegramSend_(cfg, route.chat_id, renderReply_(route, cfg));
+      if (!route.callback_id && route.private && shouldAnswerStranger_(route.user_id)) telegramSend_(cfg, route.chat_id, renderReply_(route, cfg));
       continue;
     }
     var reply;
@@ -268,7 +309,8 @@ function telegramPoll_(cfg) {
       logError_('command failed', { action: route.action, error: String(e && e.message) });
       reply = '⚠️ تعذر تنفيذ الأمر حاليًا بسبب خطأ داخلي. حاول مرة أخرى بعد قليل.';
     }
-    telegramSend_(cfg, cfg.ownerId, reply);
+    var extra = route.reply_to ? { reply_parameters: { message_id: route.reply_to, allow_sending_without_reply: true } } : undefined;
+    telegramSend_(cfg, cfg.ownerId, reply, extra);
     handled++;
   }
   return { updates: updates.length, handled: handled };

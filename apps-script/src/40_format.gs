@@ -103,6 +103,7 @@ function formatDriveNotification_(e, cfg) {
     L.push('<b>الصلاحيات:</b> أُضيفت ' + (e.details.added || 0) + '، أُزيلت ' + (e.details.removed || 0));
   }
   if (e.operation === 'deleted') L.push('ℹ️ البيانات من آخر حالة معروفة للملف، وقد لا يعمل الرابط.');
+  if (e.source === 'reconcile') L.push('ℹ️ رُصد هذا التغيير أثناء المطابقة الدورية لملفاتك، وقد يكون حدث في وقت سابق.');
   if (e.operation === 'access_lost') L.push('ℹ️ لم يعد الملف ظاهرًا لحسابك (حُذف نهائيًا أو أُلغيت مشاركته).');
   L.push('');
   L.push('<b>وقت التغيير:</b> ' + escapeHtml_(formatDateTime_(e.change_time || e.modified_time, cfg.tz)));

@@ -68,7 +68,7 @@ function gmailStatsUpdate_(parsed, summary, cfg) {
   });
   var recent = pushBounded_(getJson_('recent.gmail', []), [{
     s: truncate_(parsed.subject, 80), f: truncate_(parsed.senderName || '', 40), e: truncate_(parsed.senderEmail || '', 60),
-    t: parsed.receivedAt, i: important ? 1 : 0, a: parsed.attachmentCount || 0, u: parsed.gmailUrl,
+    t: parsed.receivedAt, i: important ? 1 : 0, a: parsed.attachmentCount || 0, u: parsed.gmailUrl, id: parsed.messageId,
   }], LIMITS.RECENT_MAX);
   return { 'stats.day': day, 'stats.digest': fitDigest_(dg), 'recent.gmail': recent };
 }
@@ -82,7 +82,7 @@ function driveStatsUpdate_(events, cfg) {
     var b = driveBucket_(e.operation);
     [day, dg].forEach(function (s) { s.d.total++; s.d[b]++; });
     if ((dg.driveTop || []).length < 8 && e.operation !== 'modified') dg.driveTop.push({ n: truncate_(e.file_name || '', 60), o: e.operation });
-    recentItems.push({ n: truncate_(e.file_name || '', 70), o: e.operation, m: e.mime_type, t: e.change_time || e.modified_time, p: truncate_(e.folder_path || '', 60), u: e.web_view_link });
+    recentItems.push({ n: truncate_(e.file_name || '', 70), o: e.operation, m: e.mime_type, t: e.change_time || e.modified_time, p: truncate_(e.folder_path || '', 60), u: e.web_view_link, r: driveRef_(e) });
   });
   var recent = pushBounded_(getJson_('recent.drive', []), recentItems.slice(-LIMITS.RECENT_MAX), LIMITS.RECENT_MAX);
   return { 'stats.day': day, 'stats.digest': fitDigest_(dg), 'recent.drive': recent };
