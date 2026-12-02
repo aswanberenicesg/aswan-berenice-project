@@ -4,19 +4,36 @@
 #
 # Env: PGHOST PGPORT PGUSER PGPASSWORD PGDATABASE (standard libpq variables)
 #      MIGRATIONS_DIR (default: /migrations)
-#      Optional config: TELEGRAM_OWNER_ID ASWAN_TIMEZONE OPENAI_MODEL AI_ENABLED
+#      Optional config: TELEGRAM_OWNER_ID ASWAN_TIMEZONE AI_ENABLED AI_PROVIDER GEMINI_MODEL OPENAI_MODEL
 #                       GMAIL_START_FROM DAILY_SUMMARY_HOUR DAILY_SUMMARY_MINUTE
 set -eu
 
-# Validate the AI switch before touching the database (fail fast, nothing half-applied).
+# Validate the AI settings before touching the database (fail fast, nothing half-applied).
+#   AI_ENABLED   true|false (default false)
+#   AI_PROVIDER  gemini|openai (default gemini). Exactly one provider is ever used; there is no
+#                automatic fallback to the other one.
+#   Only the SELECTED provider's key is required, and only when AI_ENABLED=true.
+valid_model() { case "$1" in ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*) return 1;; esac; [ ${#1} -le 100 ]; }
+AI_PROVIDER="${AI_PROVIDER:-gemini}"
+case "$AI_PROVIDER" in
+  gemini|openai) ;;
+  *) echo "migrate: AI_PROVIDER must be gemini or openai (got '$AI_PROVIDER')" >&2; exit 1;;
+esac
+if [ -n "${GEMINI_MODEL:-}" ] && ! valid_model "$GEMINI_MODEL"; then echo "migrate: invalid GEMINI_MODEL" >&2; exit 1; fi
+if [ -n "${OPENAI_MODEL:-}" ] && ! valid_model "$OPENAI_MODEL"; then echo "migrate: invalid OPENAI_MODEL" >&2; exit 1; fi
 case "${AI_ENABLED:-false}" in
   true)
-    if [ "${OPENAI_API_KEY_CONFIGURED:-}" != "true" ]; then
-      echo "migrate: AI_ENABLED=true but OPENAI_API_KEY is empty. Set the key or set AI_ENABLED=false." >&2; exit 1
+    if [ "$AI_PROVIDER" = gemini ] && [ "${GEMINI_API_KEY_CONFIGURED:-}" != "true" ]; then
+      echo "migrate: AI_ENABLED=true and AI_PROVIDER=gemini but GEMINI_API_KEY is empty. Set the key, choose another provider, or set AI_ENABLED=false." >&2; exit 1
+    fi
+    if [ "$AI_PROVIDER" = openai ] && [ "${OPENAI_API_KEY_CONFIGURED:-}" != "true" ]; then
+      echo "migrate: AI_ENABLED=true and AI_PROVIDER=openai but OPENAI_API_KEY is empty. Set the key, choose another provider, or set AI_ENABLED=false." >&2; exit 1
     fi;;
   false) ;;
   *) echo "migrate: AI_ENABLED must be true or false" >&2; exit 1;;
 esac
+# Used by the unit tests: stop after validation, without a database.
+if [ "${MIGRATE_VALIDATE_ONLY:-}" = "1" ]; then echo "migrate: configuration valid (provider=$AI_PROVIDER, enabled=${AI_ENABLED:-false})"; exit 0; fi
 
 DIR="${MIGRATIONS_DIR:-/migrations}"
 PSQL="psql -v ON_ERROR_STOP=1 -X -q"
@@ -71,12 +88,11 @@ if [ -n "${TELEGRAM_OWNER_ID:-}" ]; then
   setcfg telegram_owner_id "\"$TELEGRAM_OWNER_ID\""
 fi
 [ -n "${ASWAN_TIMEZONE:-}" ] && setcfg timezone "\"$ASWAN_TIMEZONE\""
-if [ -n "${OPENAI_MODEL:-}" ]; then
-  case "$OPENAI_MODEL" in *[!A-Za-z0-9._:-]*) echo "migrate: invalid OPENAI_MODEL" >&2; exit 1;; esac
-  mergecfg ai "{\"model\": \"$OPENAI_MODEL\"}"
-fi
+mergecfg ai "{\"provider\": \"$AI_PROVIDER\"}"
+[ -n "${GEMINI_MODEL:-}" ] && mergecfg ai "{\"gemini_model\": \"$GEMINI_MODEL\"}"
+[ -n "${OPENAI_MODEL:-}" ] && mergecfg ai "{\"openai_model\": \"$OPENAI_MODEL\"}"
 # AI is opt-in. Anything other than an explicit AI_ENABLED=true leaves it off, so no email data
-# is ever sent to OpenAI by default. Enabling it without an API key is refused.
+# is ever sent to an AI provider by default.
 case "${AI_ENABLED:-false}" in
   true) mergecfg ai '{"enabled": true}';;
   *) mergecfg ai '{"enabled": false}';;

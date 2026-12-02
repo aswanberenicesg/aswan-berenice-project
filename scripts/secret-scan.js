@@ -29,7 +29,7 @@ const RULES = [
   // KEY=value assignments for every secret variable this project uses.
   {
     id: 'secret-assignment',
-    re: /\b(TELEGRAM_BOT_TOKEN|GOOGLE_OAUTH_CLIENT_SECRET|OPENAI_API_KEY|N8N_ENCRYPTION_KEY|POSTGRES_PASSWORD|N8N_DB_PASSWORD|ASWAN_DB_PASSWORD|ADMIN_BASIC_AUTH_HASH|BACKUP_PASSPHRASE|N8N_USER_MANAGEMENT_JWT_SECRET)\s*[=:]\s*["']?([^\s"'#]{8,})/g,
+    re: /\b(TELEGRAM_BOT_TOKEN|GOOGLE_OAUTH_CLIENT_SECRET|OPENAI_API_KEY|GEMINI_API_KEY|N8N_ENCRYPTION_KEY|POSTGRES_PASSWORD|N8N_DB_PASSWORD|ASWAN_DB_PASSWORD|ADMIN_BASIC_AUTH_HASH|BACKUP_PASSPHRASE|N8N_USER_MANAGEMENT_JWT_SECRET)[ \t]*[=:][ \t]*["']?([^\s"'#]{8,})/g,
     group: 2,
   },
 ];
@@ -53,6 +53,7 @@ const ALLOWED_EXACT = [
   { value: '123456789:AAE2E_TEST_TOKEN_NOT_REAL_xxxxxxxxxxxx', paths: ['tests/e2e/run.sh'] },
   { value: 'e2e-client-secret', paths: ['tests/e2e/run.sh'] },
   { value: 'sk-e2e-test', paths: ['tests/e2e/run.sh'] },
+  { value: 'gemini-e2e-test-key', paths: ['tests/e2e/run.sh'] },
   // redaction unit-test fixtures
   { value: 'sk-proj-abcdefghijklmnopqrstuvwxyz', paths: ['tests/unit/format.test.js'] },
   { value: '123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', paths: ['tests/unit/format.test.js'] },

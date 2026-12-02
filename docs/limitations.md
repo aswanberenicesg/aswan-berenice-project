@@ -1,6 +1,6 @@
 # Known limitations
 
-These come from the Google, Telegram and OpenAI APIs or from design choices. They are stated plainly so nothing is over-promised.
+These come from the Google, Telegram and AI provider (Gemini or OpenAI) APIs or from design choices. They are stated plainly so nothing is over-promised.
 
 ## Google Drive
 
@@ -33,8 +33,10 @@ These come from the Google, Telegram and OpenAI APIs or from design choices. The
 
 ## AI summaries
 
-* The summary is produced by an external model (OpenAI). The prompt forbids invented facts, the output is schema-validated, and malformed fields are dropped. Even so, any language model can misread an email. The notification always links to the original.
-* **Off by default.** With `AI_ENABLED=false` (default) nothing is sent to OpenAI and notifications show Gmail's short snippet. With AI enabled, the sender, subject, date, attachment *names* and the email text (cut to `ai.max_input_chars`, 12,000 by default) are sent to OpenAI for every incoming email. See [privacy.md](privacy.md).
+* The summary is produced by an external model (Google Gemini or OpenAI, whichever you select). The prompt forbids invented facts, the output is schema-validated, and malformed fields are dropped. Even so, any language model can misread an email. The notification always links to the original.
+* **Off by default.** With `AI_ENABLED=false` (default) nothing is sent to any AI provider and notifications show Gmail's short snippet. With AI enabled, the sender, subject, date, attachment *names* and the email text (at most 12,000 characters) are sent to the selected provider for every incoming email. See [privacy.md](privacy.md).
+* **One provider at a time, no fallback.** If the selected provider is down or out of quota, emails keep the snippet until it recovers; they are not summarized later.
+* Gemini model prices: `gemini-3.5-flash-lite` had no price listed on Google's pricing page when checked (2026-12-01). Check your billing console.
 * "Important" means the model marked the email `high` or found an explicit request for a reply.
 
 ## Telegram

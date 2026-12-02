@@ -330,16 +330,18 @@ throw new Error($('Describe changes error').first().json.message);
 // ======================================================================= 03 AI
 function aiSummarization() {
   const wf = new Workflow('ai', '03 - AI Email Summarization', {
-    settings: { saveDataSuccessExecution: 'none', saveDataErrorExecution: 'all' },
+    // Never store execution data for this workflow: it carries email text on its way to the provider.
+    settings: { saveDataSuccessExecution: 'none', saveDataErrorExecution: 'none' },
   });
   stickyNote(wf, 'About', [
     '## 03 - AI Email Summarization',
-    'Called by 01 with parsed emails. Builds a strict JSON-schema request (Arabic output, only facts present',
-    'in the email, email content treated as untrusted data) and validates the reply.',
-    'If AI is disabled, the API fails (after retries), or the reply is invalid, returns a fallback that uses',
-    "only Gmail's short snippet, so the notification is still delivered.",
-    'Returns exactly one item per input: { message_id, summary }.',
-  ].join('\n'), 0, -2, 620, 220);
+    'Called by 01 with parsed emails. AI is OFF unless ai.enabled is exactly true.',
+    'ai.provider selects ONE provider (gemini or openai). Each email goes to that provider only:',
+    'there is no automatic fallback to the other provider. Prompt, schema, validation and error',
+    'handling are provider-independent (src/ai/summarize.js); src/ai/providers/* adapt the wire format.',
+    "On any failure (after 3 tries) the notification uses Gmail's short snippet instead.",
+    'Returns exactly one item per input: { message_id, summary }. No execution data is saved.',
+  ].join('\n'), 0, -2, 720, 240);
 
   calledTrigger(wf, 'When called by 01');
   pgNode(wf, 'Load AI config', 'SELECT aswan.get_config() AS cfg;', null, { executeOnce: true });
@@ -348,41 +350,51 @@ const ai = __aswan('ai/summarize');
 const cfg = $('Load AI config').first().json.cfg;
 const aicfg = cfg.ai || {};
 // AI is opt-in: ai.prepare() returns skip=true (no request, snippet only) unless ai.enabled === true.
+// An invalid provider or model throws here, before anything is sent (no silent fallback).
 return $('When called by 01').all().map((it) => ({ json: Object.assign({ message_id: it.json.message_id }, ai.prepare(it.json.parsed, aicfg)) }));
 `);
   ifNode(wf, 'AI enabled?', '={{ $json.skip === false && !!$json.request }}');
-  httpNode(wf, 'OpenAI chat completion', {
+  ifNode(wf, 'Provider is Gemini?', "={{ $json.provider === 'gemini' }}", { row: 0 });
+  ifNode(wf, 'Provider is OpenAI?', "={{ $json.provider === 'openai' }}", { row: 1 });
+  httpNode(wf, 'Gemini generateContent', {
     method: 'POST',
-    url: "={{ $('Load AI config').first().json.cfg.api.openai_base }}/v1/chat/completions",
-    auth: 'openai',
+    url: "={{ $('Load AI config').first().json.cfg.api.gemini_base + $json.path }}",
+    auth: 'gemini',
+    version: 4.5,
     jsonBody: '={{ JSON.stringify($json.request) }}',
     timeout: 60000,
   }, { onError: 'continueRegularOutput', maxTries: 3, waitBetweenTries: 5000 });
+  httpNode(wf, 'OpenAI chat completion', {
+    method: 'POST',
+    url: "={{ $('Load AI config').first().json.cfg.api.openai_base + $json.path }}",
+    auth: 'openai',
+    version: 4.5,
+    jsonBody: '={{ JSON.stringify($json.request) }}',
+    timeout: 60000,
+  }, { onError: 'continueRegularOutput', maxTries: 3, waitBetweenTries: 5000, row: 1 });
   codeNode(wf, 'Validate summaries', ['ai/summarize'], `
 const ai = __aswan('ai/summarize');
 return $input.all().map((it, i) => {
   const src = $('Prepare requests').itemMatching(i).json;
   const j = it.json || {};
-  let r;
-  if (j.error) {
-    const txt = JSON.stringify(j.error);
-    const m = txt.match(/\\b(4\\d\\d|5\\d\\d)\\b/);
-    r = { ok: false, error: 'openai_http_' + (m ? m[1] : 'network') };
-  } else {
-    r = ai.parseChatResponse(200, j);
-  }
-  const summary = r.ok ? Object.assign({ ai_status: 'ok' }, r.summary) : ai.fallbackSummary(src.parsed || {}, r.error);
+  const r = ai.interpret(src.provider, j.error ? { error: j.error, details: j.details } : { body: j });
+  const summary = r.ok ? Object.assign({ ai_status: 'ok', ai_provider: src.provider }, r.summary)
+    : Object.assign(ai.fallbackSummary(src.parsed || {}, r.error), { ai_provider: src.provider });
   return { json: { message_id: src.message_id, summary } };
 });
 `);
   codeNode(wf, 'Fallback summaries', ['ai/summarize'], `
 const ai = __aswan('ai/summarize');
 return $input.all().map((it) => ({ json: { message_id: it.json.message_id, summary: ai.fallbackSummary(it.json.parsed || {}, 'disabled') } }));
-`, { row: 1 });
+`, { row: 2 });
 
   wf.chain('When called by 01', 'Load AI config', 'Prepare requests', 'AI enabled?');
-  wf.connect('AI enabled?', 'OpenAI chat completion', 0);
+  wf.connect('AI enabled?', 'Provider is Gemini?', 0);
   wf.connect('AI enabled?', 'Fallback summaries', 1);
+  wf.connect('Provider is Gemini?', 'Gemini generateContent', 0);
+  wf.connect('Provider is Gemini?', 'Provider is OpenAI?', 1);
+  wf.connect('Provider is OpenAI?', 'OpenAI chat completion', 0);
+  wf.connect('Gemini generateContent', 'Validate summaries');
   wf.connect('OpenAI chat completion', 'Validate summaries');
   return wf;
 }

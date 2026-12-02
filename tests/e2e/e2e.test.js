@@ -213,7 +213,9 @@ test('gmail: re-running does not send duplicates', { skip }, async () => {
 });
 
 test('gmail: AI unavailable still delivers the notification with a short snippet', { skip }, async () => {
-  await mock('openai/mode', { mode: 'fail' });
+  // Gemini is the configured provider in this run.
+  const openaiCalls0 = (await state()).openai.calls;
+  await mock('gemini/mode', { mode: 'fail' });
   await mock('gmail/add', { messages: [fx.message({ id: 'e2e0000000000006', subject: 'Server maintenance', snippet: 'Maintenance window tonight from 1 to 3 AM.', internalDate: now(),
     body: fx.textPart('text/plain', 'Maintenance window tonight from 1 to 3 AM.') })] });
   const before = (await sent()).length;
@@ -223,14 +225,15 @@ test('gmail: AI unavailable still delivers the notification with a short snippet
   assert.match(m.text, /Maintenance window tonight/);
   const row = (await q("SELECT ai_status FROM aswan.gmail_messages WHERE message_id='e2e0000000000006'"))[0];
   assert.equal(row.ai_status, 'unavailable');
-  await mock('openai/mode', { mode: 'ok' });
+  assert.equal((await state()).openai.calls, openaiCalls0, 'no automatic fallback to OpenAI');
+  await mock('gemini/mode', { mode: 'ok' });
 });
 
-test('gmail: AI disabled sends nothing to OpenAI and uses only the Gmail snippet', { skip }, async () => {
-  await mock('openai/mode', { mode: 'ok' });
+test('gmail: AI disabled sends nothing to Gemini or OpenAI and uses only the Gmail snippet', { skip }, async () => {
   await q(`SELECT aswan.merge_config('ai', '{"enabled": false}')`);
   const st0 = await state();
   const calls0 = st0.openai.calls;
+  const gcalls0 = st0.gemini.calls;
   const req0 = st0.requests.length;
   await mock('gmail/add', { messages: [fx.message({ id: 'e2e000000000000a', subject: 'Private matter', snippet: 'Gmail snippet only.', internalDate: now(),
     body: fx.textPart('text/plain', 'Confidential body text that must stay private.') })] });
@@ -242,7 +245,8 @@ test('gmail: AI disabled sends nothing to OpenAI and uses only the Gmail snippet
   assert.ok(!m.text.includes('Confidential body'), 'full body never forwarded');
   const st1 = await state();
   assert.equal(st1.openai.calls, calls0, 'no OpenAI call while AI is disabled');
-  assert.ok(!st1.requests.slice(req0).some((r) => r.path.startsWith('/openai')), 'no request reached the OpenAI endpoint');
+  assert.equal(st1.gemini.calls, gcalls0, 'no Gemini call while AI is disabled');
+  assert.ok(!st1.requests.slice(req0).some((r) => r.path.startsWith('/openai') || r.path.startsWith('/gemini')), 'no request reached either AI endpoint');
   const row = (await q("SELECT ai_status FROM aswan.gmail_messages WHERE message_id='e2e000000000000a'"))[0];
   assert.equal(row.ai_status, 'disabled');
   await q(`SELECT aswan.merge_config('ai', '{"enabled": true}')`);
@@ -408,3 +412,92 @@ test('error monitoring: revoked Google access produces an Arabic owner alert', {
   assert.ok(errs.some((e) => e.severity === 'critical' && e.service === 'google'));
   await mock('gmail/mode', { mode: 'ok' });
 });
+
+// ------------------------------------------------------------------ AI providers (Gemini and OpenAI, both mocked)
+const FIXTURE_SECRETS = ['gemini-e2e-test-key', 'sk-e2e-test', 'e2e-google-token', 'e2e-refresh', 'e2e-client-secret', 'AAE2E_TEST_TOKEN_NOT_REAL'];
+
+async function aiEmail(id, subject, bodyText) {
+  await mock('gmail/add', { messages: [fx.message({ id, subject, snippet: `${subject} snippet`, internalDate: now(),
+    parts: [fx.textPart('text/plain', bodyText), fx.attachmentPart('contract.pdf', 'application/pdf', 4000)] })] });
+  const before = (await sent()).length;
+  runWorkflow('AswanWF01GmailMn');
+  const m = await waitFor(async () => (await sent()).slice(before).find((x) => x.text.includes(subject)), `notification for ${subject}`, 200000);
+  await new Promise((r) => setTimeout(r, 3000));
+  const all = (await sent()).filter((x) => x.text.includes(subject));
+  assert.equal(all.length, 1, `exactly one Telegram notification for ${subject}`);
+  return { m, row: (await q('SELECT ai_status, summary FROM aswan.gmail_messages WHERE message_id=$1', [id]))[0] };
+}
+function migrateWith(env) {
+  const flags = Object.entries(env).map(([k, v]) => `-e ${k}=${v}`).join(' ');
+  execSync(`${COMPOSE} run --rm --no-deps ${flags} migrate`, { stdio: 'pipe', timeout: 120000 });
+}
+async function workflowVersions() {
+  const raw = execSync(`${COMPOSE} exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d n8n -At -c "SELECT json_agg(w) FROM workflow_entity w"'`, { encoding: 'utf8' });
+  return JSON.parse(raw.trim()).map((w) => `${w.id}:${w.versionId}`).sort().join(',');
+}
+
+test('ai (Gemini selected): full email processing, Gemini receives the request, OpenAI receives none', { skip }, async () => {
+  const cfg = (await q('SELECT aswan.get_config() AS c'))[0].c.ai;
+  assert.equal(cfg.provider, 'gemini');
+  assert.equal(cfg.enabled, true);
+  const st0 = await state();
+  const long = `Please review the contract before Thursday. ${'Paragraph text. '.repeat(1500)}`;
+  const { m, row } = await aiEmail('e2e00000000000b1', 'Gemini contract review', long);
+  const st1 = await state();
+  assert.equal(st1.gemini.calls - st0.gemini.calls, 1, 'one Gemini request');
+  assert.equal(st1.openai.calls, st0.openai.calls, 'zero OpenAI requests');
+  assert.ok(st1.gemini.paths.slice(-1)[0].endsWith('/v1beta/models/gemini-3.5-flash-lite:generateContent'));
+  assert.match(m.text, /ملخص آلي للرسالة بعنوان «Gemini contract review»/);
+  assert.match(m.text, /مراجعة الطلب والرد عليه/);
+  assert.equal(row.ai_status, 'ok');
+  assert.equal(row.summary.ai_provider, 'gemini');
+  const sentBody = st1.gemini.bodies.slice(-1)[0];
+  assert.ok(sentBody.includes('contract.pdf'), 'attachment name is sent (documented)');
+  assert.ok(!sentBody.includes('application/pdf') && !sentBody.includes('QUFB'), 'attachment type/content not sent');
+  assert.ok((sentBody.match(/Paragraph text\./g) || []).length < 800, 'email text capped at 12,000 characters');
+  for (const sec of FIXTURE_SECRETS) assert.ok(!sentBody.includes(sec), 'no credentials in the request body');
+});
+
+test('ai (switch to OpenAI by environment only): same workflows, OpenAI receives the request, Gemini none', { skip }, async () => {
+  const versions0 = await workflowVersions();
+  migrateWith({ AI_PROVIDER: 'openai' });
+  assert.equal((await q('SELECT aswan.get_config() AS c'))[0].c.ai.provider, 'openai');
+  const st0 = await state();
+  const { m, row } = await aiEmail('e2e00000000000b2', 'OpenAI contract review', 'Please sign before Thursday.');
+  const st1 = await state();
+  assert.equal(st1.openai.calls - st0.openai.calls, 1, 'one OpenAI request');
+  assert.equal(st1.gemini.calls, st0.gemini.calls, 'zero Gemini requests');
+  const sentBody = JSON.parse(st1.openai.bodies.slice(-1)[0]);
+  assert.equal(sentBody.model, 'gpt-6-luna');
+  for (const sec of FIXTURE_SECRETS) assert.ok(!JSON.stringify(sentBody).includes(sec), 'no credentials in the request body');
+  assert.match(m.text, /ملخص آلي للرسالة بعنوان «OpenAI contract review»/);
+  assert.equal(row.summary.ai_provider, 'openai');
+  assert.equal(await workflowVersions(), versions0, 'no workflow was changed or re-imported to switch providers');
+  migrateWith({ AI_PROVIDER: 'gemini' });
+  assert.equal((await q('SELECT aswan.get_config() AS c'))[0].c.ai.provider, 'gemini');
+});
+
+test('ai (invalid configuration): migrate refuses an unknown provider and a missing selected key', { skip }, async () => {
+  assert.throws(() => migrateWith({ AI_PROVIDER: 'claude' }));
+  assert.throws(() => migrateWith({ AI_PROVIDER: 'openai', OPENAI_API_KEY_CONFIGURED: '' }));
+  assert.equal((await q('SELECT aswan.get_config() AS c'))[0].c.ai.provider, 'gemini', 'configuration unchanged');
+});
+
+for (const [mode, kind, tries] of [['rate_limit', 'rate_limit', 3], ['quota', 'quota', 3], ['auth', 'auth', 3], ['fail', 'server', 3], ['invalid', 'invalid_json', 1], ['empty', 'empty', 1]]) {
+  test(`ai (Gemini ${mode}): bounded retries, snippet fallback, one notification, no switch to OpenAI`, { skip }, async () => {
+    await mock('gemini/mode', { mode });
+    const st0 = await state();
+    const id = `e2e00000000000c${['rate_limit', 'quota', 'auth', 'fail', 'invalid', 'empty'].indexOf(mode)}`;
+    const subject = `Gemini ${mode} case`;
+    const { m, row } = await aiEmail(id, subject, 'Plain text.');
+    const st1 = await state();
+    assert.equal(st1.gemini.calls - st0.gemini.calls, tries, `${tries} Gemini attempt(s)`);
+    assert.equal(st1.openai.calls, st0.openai.calls, 'never falls back to OpenAI');
+    assert.match(m.text, /الملخص الذكي غير متاح/);
+    assert.match(m.text, new RegExp(`${subject} snippet`));
+    assert.equal(row.ai_status, 'unavailable');
+    assert.equal(row.summary.ai_error, `gemini:${kind}`);
+    await mock('gemini/mode', { mode: 'ok' });
+  });
+}
+

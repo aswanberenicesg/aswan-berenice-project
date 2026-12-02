@@ -46,6 +46,12 @@ const builders = {
     type: 'httpHeaderAuth',
     data: { name: 'Authorization', value: `Bearer ${env.OPENAI_API_KEY || 'not-configured'}` },
   }),
+  gemini: () => ({
+    id: 'AswanCredGemini1',
+    name: 'Aswan Gemini API Key',
+    type: 'httpHeaderAuth',
+    data: { name: 'x-goog-api-key', value: env.GEMINI_API_KEY || 'not-configured' },
+  }),
   telegram: () => ({
     id: 'AswanCredTgram01',
     name: 'Aswan Telegram Bot',
@@ -55,7 +61,7 @@ const builders = {
 };
 
 if (!outFile || !kinds.length) {
-  console.error('usage: make-credentials.js <outfile> <postgres|google|openai|telegram>...');
+  console.error('usage: make-credentials.js <outfile> <postgres|google|openai|gemini|telegram>...');
   process.exit(2);
 }
 const creds = kinds.map((k) => {

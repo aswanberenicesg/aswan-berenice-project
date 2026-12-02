@@ -52,6 +52,19 @@ test('config defaults and owner id', { skip }, async () => {
   assert.equal((await q('SELECT aswan.owner_chat_id() AS o'))[0].o, '111222333');
 });
 
+test('migration 004: provider defaults (Gemini preferred, AI still off, no legacy model key)', { skip }, async () => {
+  const cfg = (await q('SELECT aswan.get_config() AS c'))[0].c;
+  assert.equal(cfg.ai.provider, 'gemini');
+  assert.equal(cfg.ai.gemini_model, 'gemini-3.5-flash-lite');
+  assert.equal(cfg.ai.openai_model, 'gpt-6-luna');
+  assert.equal(cfg.ai.enabled, false);
+  assert.equal(cfg.ai.max_input_chars, 12000);
+  assert.ok(cfg.ai.max_output_tokens >= 2000);
+  assert.ok(!('model' in cfg.ai), 'single-provider ai.model removed');
+  assert.equal(cfg.api.gemini_base, 'https://generativelanguage.googleapis.com');
+  assert.ok(cfg.api.openai_base, 'OpenAI base URL kept');
+});
+
 test('app role cannot alter migrations table or create tables (least privilege)', { skip }, async () => {
   await assert.rejects(q("INSERT INTO aswan.schema_migrations (version) VALUES ('x')"), /permission denied/);
   await assert.rejects(q('CREATE TABLE aswan.evil (x int)'), /permission denied/);
@@ -226,6 +239,7 @@ test('daily stats, sent-once flag, and bot queries', { skip }, async () => {
   const st = await call('bot_query', { action: 'status' });
   assert.equal(st.cursors.gmail_history_id.value, 'set');
   assert.equal(st.ai.enabled, false);
+  assert.equal(st.ai.provider, 'gemini');
   const gm = await call('bot_query', { action: 'gmail' });
   assert.ok(gm.some((m) => m.message_id === 'm1'));
   const det = await call('bot_query', { action: 'details_gmail', ref: 'm1' });

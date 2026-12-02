@@ -19,7 +19,7 @@ const ALLOWED_TYPES = {
   'n8n-nodes-base.errorTrigger': [1],
   'n8n-nodes-base.telegramTrigger': [1.2],
   'n8n-nodes-base.postgres': [2.6],
-  'n8n-nodes-base.httpRequest': [4.2],
+  'n8n-nodes-base.httpRequest': [4.2, 4.5],
   'n8n-nodes-base.code': [2],
   'n8n-nodes-base.if': [2.2],
   'n8n-nodes-base.executeWorkflow': [1.2],
@@ -119,46 +119,121 @@ test('Code node bundle executes: Gmail parse → format inside the bundled runti
   assert.match(out[0].json.text, /Bundle check/);
 });
 
-test('privacy: only workflow 03 talks to OpenAI, and only behind the AI-enabled gate', () => {
-  for (const w of workflows) {
-    const s = JSON.stringify(w.json);
-    const usesOpenAI = s.includes(CREDENTIALS.openai.id) || s.includes('openai_base');
-    assert.equal(usesOpenAI, w.json.id === WORKFLOW_IDS.ai, `${w.json.name} must not reach OpenAI`);
-  }
-  const wf = workflows.find((w) => w.json.id === WORKFLOW_IDS.ai).json;
-  const http = wf.nodes.filter((n) => n.type === 'n8n-nodes-base.httpRequest');
-  assert.deepEqual(http.map((n) => n.name), ['OpenAI chat completion']);
-  // The HTTP node's only input is the TRUE output of the gate.
+const AI_HTTP = { gemini: 'Gemini generateContent', openai: 'OpenAI chat completion' };
+
+function aiWorkflow() {
+  return workflows.find((w) => w.json.id === WORKFLOW_IDS.ai).json;
+}
+function inputsOf(wf, nodeName) {
   const inputs = [];
   for (const [from, c] of Object.entries(wf.connections)) {
-    (c.main || []).forEach((outs, idx) => (outs || []).forEach((t) => { if (t.node === 'OpenAI chat completion') inputs.push([from, idx]); }));
+    (c.main || []).forEach((outs, idx) => (outs || []).forEach((t) => { if (t.node === nodeName) inputs.push([from, idx]); }));
   }
-  assert.deepEqual(inputs, [['AI enabled?', 0]]);
-  const gate = wf.nodes.find((n) => n.name === 'AI enabled?');
-  assert.equal(gate.parameters.conditions.conditions[0].leftValue, '={{ $json.skip === false && !!$json.request }}');
+  return inputs;
+}
+/** Evaluate an IF node's "={{ expr }}" condition for one item, as n8n would. */
+function ifTrue(wf, nodeName, json) {
+  const node = wf.nodes.find((n) => n.name === nodeName);
+  const expr = node.parameters.conditions.conditions[0].leftValue.replace(/^=\{\{\s*/, '').replace(/\s*\}\}$/, '');
+  // eslint-disable-next-line no-new-func
+  return Boolean(new Function('$json', `return (${expr});`)(json));
+}
+/** Follow one prepared item through the routing IFs; returns the HTTP node it reaches, or null. */
+function route(wf, json) {
+  if (!ifTrue(wf, 'AI enabled?', json)) return null;
+  if (ifTrue(wf, 'Provider is Gemini?', json)) return AI_HTTP.gemini;
+  if (ifTrue(wf, 'Provider is OpenAI?', json)) return AI_HTTP.openai;
+  return null;
+}
+function runPrepare(wf, aiCfg, parsed) {
+  const code = wf.nodes.find((n) => n.name === 'Prepare requests').parameters.jsCode;
+  const $ = (name) => ({
+    first: () => ({ json: { cfg: aiCfg === undefined ? {} : { ai: aiCfg } } }),
+    all: () => (name === 'When called by 01' ? [{ json: { message_id: 'm1', parsed } }] : []),
+  });
+  // eslint-disable-next-line no-new-func
+  return new Function('$', code)($);
+}
+const SECRET_EMAIL = { senderName: 'Sara', senderEmail: 'sara@example.com', subject: 'Secret subject', body: 'Secret body', snippet: 'short', attachmentNames: ['a.pdf'] };
+
+test('privacy: only workflow 03 talks to an AI provider, through exactly one HTTP node per provider', () => {
+  for (const w of workflows) {
+    const s = JSON.stringify(w.json);
+    const usesAI = [CREDENTIALS.openai.id, CREDENTIALS.gemini.id, 'openai_base', 'gemini_base'].some((x) => s.includes(x));
+    assert.equal(usesAI, w.json.id === WORKFLOW_IDS.ai, `${w.json.name} must not reach an AI provider`);
+  }
+  const wf = aiWorkflow();
+  const http = wf.nodes.filter((n) => n.type === 'n8n-nodes-base.httpRequest');
+  assert.deepEqual(http.map((n) => n.name).sort(), Object.values(AI_HTTP).sort());
+  const g = wf.nodes.find((n) => n.name === AI_HTTP.gemini);
+  const o = wf.nodes.find((n) => n.name === AI_HTTP.openai);
+  assert.equal(g.credentials.httpHeaderAuth.id, CREDENTIALS.gemini.id);
+  assert.equal(o.credentials.httpHeaderAuth.id, CREDENTIALS.openai.id);
+  assert.match(g.parameters.url, /cfg\.api\.gemini_base \+ \$json\.path/);
+  assert.match(o.parameters.url, /cfg\.api\.openai_base \+ \$json\.path/);
+  // Each HTTP node is reachable only from the TRUE output of its own provider check.
+  assert.deepEqual(inputsOf(wf, AI_HTTP.gemini), [['Provider is Gemini?', 0]]);
+  assert.deepEqual(inputsOf(wf, AI_HTTP.openai), [['Provider is OpenAI?', 0]]);
+  assert.deepEqual(inputsOf(wf, 'Provider is Gemini?'), [['AI enabled?', 0]]);
+  assert.deepEqual(inputsOf(wf, 'Provider is OpenAI?'), [['Provider is Gemini?', 1]]);
 });
 
-test('privacy: workflow 03 builds no OpenAI request unless ai.enabled is exactly true', () => {
-  const wf = workflows.find((w) => w.json.id === WORKFLOW_IDS.ai).json;
-  const code = wf.nodes.find((n) => n.name === 'Prepare requests').parameters.jsCode;
-  const parsed = { senderName: 'Sara', senderEmail: 'sara@example.com', subject: 'Secret subject', body: 'Secret body', snippet: 'short', attachmentNames: ['a.pdf'] };
-  const run = (aiCfg) => {
-    const $ = (name) => ({
-      first: () => ({ json: { cfg: aiCfg === undefined ? {} : { ai: aiCfg } } }),
-      all: () => (name === 'When called by 01' ? [{ json: { message_id: 'm1', parsed } }] : []),
-    });
-    // eslint-disable-next-line no-new-func
-    return new Function('$', code)($);
-  };
-  for (const cfg of [undefined, {}, { enabled: false }, { enabled: 'true' }]) {
-    const out = run(cfg);
+test('privacy: workflow 03 stores no execution data (it carries email text)', () => {
+  const wf = aiWorkflow();
+  assert.equal(wf.settings.saveDataSuccessExecution, 'none');
+  assert.equal(wf.settings.saveDataErrorExecution, 'none');
+});
+
+test('privacy: AI disabled (any provider setting) reaches neither HTTP node and carries no email data', () => {
+  const wf = aiWorkflow();
+  for (const cfg of [undefined, {}, { enabled: false }, { enabled: 'true' }, { enabled: false, provider: 'openai' }, { enabled: false, provider: 'gemini' }]) {
+    const out = runPrepare(wf, cfg, SECRET_EMAIL);
     assert.equal(out[0].json.skip, true);
     assert.equal(out[0].json.request, undefined);
+    assert.equal(route(wf, out[0].json), null, 'no provider request');
     assert.ok(!JSON.stringify(out).includes('Secret'), 'no subject/body passed along when disabled');
   }
-  const on = run({ enabled: true });
-  assert.equal(on[0].json.skip, false);
-  assert.match(JSON.stringify(on[0].json.request), /Secret body/);
+});
+
+test('routing: the selected provider, and only it, receives the email', () => {
+  const wf = aiWorkflow();
+  const g = runPrepare(wf, { enabled: true, provider: 'gemini' }, SECRET_EMAIL)[0].json;
+  assert.equal(route(wf, g), AI_HTTP.gemini);
+  assert.match(JSON.stringify(g.request), /Secret body/);
+  const o = runPrepare(wf, { enabled: true, provider: 'openai' }, SECRET_EMAIL)[0].json;
+  assert.equal(route(wf, o), AI_HTTP.openai);
+  const d = runPrepare(wf, { enabled: true }, SECRET_EMAIL)[0].json;
+  assert.equal(route(wf, d), AI_HTTP.gemini, 'default provider is Gemini');
+});
+
+test('routing: an invalid provider stops the workflow before any request (no fallback)', () => {
+  const wf = aiWorkflow();
+  assert.throws(() => runPrepare(wf, { enabled: true, provider: 'claude' }, SECRET_EMAIL), /AI provider must be "gemini" or "openai"/);
+  // Even a hand-crafted item with an unknown provider reaches no HTTP node.
+  assert.equal(route(wf, { skip: false, request: {}, provider: 'claude' }), null);
+});
+
+test('reliability: provider calls have bounded retries and never fail the batch', () => {
+  const wf = aiWorkflow();
+  for (const name of Object.values(AI_HTTP)) {
+    const n = wf.nodes.find((x) => x.name === name);
+    assert.equal(n.retryOnFail, true);
+    assert.equal(n.maxTries, 3);
+    assert.equal(n.waitBetweenTries, 5000);
+    assert.equal(n.onError, 'continueRegularOutput', 'a failed call becomes a snippet fallback, not a lost email');
+    assert.equal(n.parameters.options.timeout, 60000);
+  }
+  assert.deepEqual(inputsOf(wf, 'Validate summaries').map((x) => x[0]).sort(), Object.values(AI_HTTP).sort());
+});
+
+test('provider switching needs no workflow change: one export serves both providers', () => {
+  const before = JSON.stringify(aiWorkflow());
+  const wf = aiWorkflow();
+  runPrepare(wf, { enabled: true, provider: 'gemini' }, SECRET_EMAIL);
+  runPrepare(wf, { enabled: true, provider: 'openai' }, SECRET_EMAIL);
+  assert.equal(JSON.stringify(aiWorkflow()), before);
+  const nonCode = wf.nodes.filter((n) => n.type !== 'n8n-nodes-base.code' && n.type !== 'n8n-nodes-base.stickyNote');
+  assert.ok(!/gemini-\d|gpt-\d/.test(JSON.stringify(nonCode)), 'no model id hardcoded in node settings: models come from config');
 });
 
 test('Drive scope: whole My Drive at every depth, Shared Drives excluded, no folder filter', () => {

@@ -7,6 +7,7 @@ const CREDENTIALS = {
   postgres: { type: 'postgres', id: 'AswanCredPg00001', name: 'Aswan Postgres' },
   google: { type: 'googleOAuth2Api', id: 'AswanCredGoogle1', name: 'Aswan Google OAuth2' },
   openai: { type: 'httpHeaderAuth', id: 'AswanCredOpenAI1', name: 'Aswan OpenAI API Key' },
+  gemini: { type: 'httpHeaderAuth', id: 'AswanCredGemini1', name: 'Aswan Gemini API Key' },
   telegram: { type: 'telegramApi', id: 'AswanCredTgram01', name: 'Aswan Telegram Bot' },
 };
 
@@ -121,8 +122,9 @@ function pgNode(wf, name, query, param, extra) {
 }
 
 /**
- * HTTP Request (v4.2).
- * spec: {method, url, auth: 'google'|'openai'|null, query: [[k,v]], jsonBody, paginateToken: 'pageToken', maxPages, timeout}
+ * HTTP Request (v4.2 by default; the AI nodes use v4.5, whose error output also carries `details`
+ * with the HTTP status and the parsed error body. v4.2 drops the body of a 429 response).
+ * spec: {method, url, auth: 'google'|'openai'|'gemini'|null, query: [[k,v]], jsonBody, paginateToken, maxPages, timeout, version}
  */
 function httpNode(wf, name, spec, extra) {
   const p = {
@@ -134,10 +136,11 @@ function httpNode(wf, name, spec, extra) {
     p.authentication = 'predefinedCredentialType';
     p.nodeCredentialType = 'googleOAuth2Api';
     e.credentials = cred('google');
-  } else if (spec.auth === 'openai') {
+  } else if (spec.auth === 'openai' || spec.auth === 'gemini') {
+    // Header credentials: "Authorization: Bearer <key>" (OpenAI) or "x-goog-api-key: <key>" (Gemini).
     p.authentication = 'genericCredentialType';
     p.genericAuthType = 'httpHeaderAuth';
-    e.credentials = cred('openai');
+    e.credentials = cred(spec.auth);
   }
   if (spec.query && spec.query.length) {
     p.sendQuery = true;
@@ -163,7 +166,7 @@ function httpNode(wf, name, spec, extra) {
     };
   }
   p.options = options;
-  return wf.add(name, 'n8n-nodes-base.httpRequest', 4.2, p,
+  return wf.add(name, 'n8n-nodes-base.httpRequest', spec.version || 4.2, p,
     Object.assign({ retryOnFail: true, maxTries: 3, waitBetweenTries: 5000 }, e));
 }
 

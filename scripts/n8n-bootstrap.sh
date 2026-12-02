@@ -17,9 +17,13 @@ log() { echo "bootstrap: $*"; }
 
 [ -n "${ASWAN_DB_PASSWORD:-}" ] || { log "ASWAN_DB_PASSWORD is required"; exit 1; }
 [ -n "${TELEGRAM_BOT_TOKEN:-}" ] || log "WARNING: TELEGRAM_BOT_TOKEN is empty - notifications cannot be sent until it is set"
-[ -n "${OPENAI_API_KEY:-}" ] || log "WARNING: OPENAI_API_KEY is empty - emails will be sent with a short snippet instead of an AI summary"
+# AI keys are optional (AI is off by default). Both credentials always exist so the workflows import
+# cleanly; an empty key is stored as a placeholder and is never used because migrate refuses
+# AI_ENABLED=true without the selected provider's key.
+[ -n "${GEMINI_API_KEY:-}" ] || log "note: GEMINI_API_KEY is empty (needed only with AI_ENABLED=true and AI_PROVIDER=gemini)"
+[ -n "${OPENAI_API_KEY:-}" ] || log "note: OPENAI_API_KEY is empty (needed only with AI_ENABLED=true and AI_PROVIDER=openai)"
 
-kinds="postgres telegram openai"
+kinds="postgres telegram openai gemini"
 if n8n export:credentials --id=AswanCredGoogle1 --output="$TMP/google-existing.json" >/dev/null 2>&1 \
    && [ -s "$TMP/google-existing.json" ] && [ "${GOOGLE_CREDENTIAL_RESET:-false}" != "true" ]; then
   log "Google credential exists - keeping it (and its OAuth tokens)"

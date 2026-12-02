@@ -19,7 +19,7 @@ services:
 
   migrate:
     environment:
-      ASWAN_TEST_API_OVERRIDE: '{"gmail_base":"http://mock:8080/google","drive_base":"http://mock:8080/google","openai_base":"http://mock:8080/openai"}'
+      ASWAN_TEST_API_OVERRIDE: '{"gmail_base":"http://mock:8080/google","drive_base":"http://mock:8080/google","gemini_base":"http://mock:8080/gemini","openai_base":"http://mock:8080/openai"}'
 
   n8n-bootstrap:
     depends_on:

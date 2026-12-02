@@ -21,11 +21,11 @@ for key in POSTGRES_PASSWORD N8N_DB_PASSWORD ASWAN_DB_PASSWORD N8N_ENCRYPTION_KE
 done
 
 missing=()
-for key in N8N_DOMAIN ACME_EMAIL ADMIN_BASIC_AUTH_HASH TELEGRAM_BOT_TOKEN TELEGRAM_OWNER_ID GOOGLE_OAUTH_CLIENT_ID GOOGLE_OAUTH_CLIENT_SECRET OPENAI_API_KEY; do
+for key in N8N_DOMAIN ACME_EMAIL ADMIN_BASIC_AUTH_HASH TELEGRAM_BOT_TOKEN TELEGRAM_OWNER_ID GOOGLE_OAUTH_CLIENT_ID GOOGLE_OAUTH_CLIENT_SECRET; do
   v=$(grep -E "^${key}=" .env | cut -d= -f2- || true)
   case "$v" in ''|*example.com*|REPLACE_WITH*) missing+=("$key");; esac
 done
 if [ ${#missing[@]} -gt 0 ]; then
   echo "init-env: still to fill in .env: ${missing[*]}"
-  echo "          (TELEGRAM_OWNER_ID can be filled after the first start; OPENAI_API_KEY is optional)"
+  echo "          (TELEGRAM_OWNER_ID can be filled after the first start. AI is off by default; GEMINI_API_KEY or OPENAI_API_KEY is needed only if you enable it)"
 fi

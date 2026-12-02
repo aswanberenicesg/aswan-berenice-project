@@ -572,7 +572,8 @@ LANGUAGE sql STABLE AS $$
                    AND (last_error_at IS NULL OR last_error_at < last_success_at)))
       FROM aswan.monitoring_cursors), '{}'::jsonb),
     'ai', jsonb_build_object(
-      'enabled', coalesce((aswan.get_config()->'ai'->>'enabled')::boolean, true),
+      'enabled', coalesce((aswan.get_config()->'ai'->>'enabled')::boolean, false),
+      'provider', coalesce(aswan.get_config()->'ai'->>'provider', 'gemini'),
       'last_status', (SELECT ai_status FROM aswan.gmail_messages WHERE ai_status IS NOT NULL ORDER BY updated_at DESC LIMIT 1)),
     'queue', jsonb_build_object(
       'gmail_pending', (SELECT count(*) FROM aswan.gmail_messages WHERE status IN ('pending', 'processing', 'failed')),

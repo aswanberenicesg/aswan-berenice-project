@@ -4,11 +4,11 @@
 
 Monitors **one Google account** (all incoming Gmail plus all of My Drive, at every folder depth) and sends clear Arabic notifications to **one authorized Telegram user**. Optionally, each email gets an AI summary with required actions and deadlines. There is a daily summary at 21:00 Cairo time and a bot to query status and recent activity.
 
-> **Privacy: AI is off by default.** With `AI_ENABLED=false` (the default) nothing is sent to OpenAI, and each notification shows Gmail's short snippet instead of a summary. If you set `AI_ENABLED=true`, then for **every incoming email** the sender name and address, subject, date, attachment file names and the email text (up to `ai.max_input_chars`, 12,000 characters by default) are sent to OpenAI. Attachment contents are never sent. Details: [docs/privacy.md](docs/privacy.md).
+> **Privacy: AI is off by default.** With `AI_ENABLED=false` (the default) nothing is sent to any AI provider, and each notification shows Gmail's short snippet instead of a summary. If you set `AI_ENABLED=true`, then for **every incoming email** the sender name and address, subject, date, attachment file names and the email text (at most 12,000 characters) are sent to the **one** provider you select with `AI_PROVIDER`: Google Gemini (default) or OpenAI. Attachment contents are never sent, and there is no automatic fallback to the other provider. Details: [docs/privacy.md](docs/privacy.md).
 >
 > **Shared Drives are not monitored.** Only My Drive (and files shared with you) is covered. See [limitations](docs/limitations.md#google-drive).
 
-Built with n8n Community Edition 3.4.1, PostgreSQL 17, the Gmail and Google Drive APIs, the Telegram Bot API and OpenAI, deployed with Docker Compose behind HTTPS (Caddy) on a Linux VPS.
+Built with n8n Community Edition 3.4.1, PostgreSQL 17, the Gmail and Google Drive APIs, the Telegram Bot API and, optionally, Google Gemini or OpenAI, deployed with Docker Compose behind HTTPS (Caddy) on a Linux VPS.
 
 Example with AI enabled:
 ```
@@ -40,6 +40,7 @@ Example with AI enabled:
 * **Telegram bot:** `/start /status /today /gmail /drive /help`, plus a **Details** button on every notification. Only the owner can use it. Others get a rate-limited refusal.
 * **Daily summary:** new, important and with-attachment emails, Drive changes by type, and (with AI enabled) AI-extracted actions, pending requests and deadlines.
 * **Reliability:** PostgreSQL-backed cursors and queues, idempotent processing, no duplicates, retries with backoff, recovery after downtime, daily reconciliation, and Arabic error alerts.
+* **AI providers:** Google Gemini (default, `gemini-3.5-flash-lite`) or OpenAI (`gpt-6-luna`), one at a time, switched in `.env` without touching workflows. Both answer in one validated schema. See [docs/ai-providers.md](docs/ai-providers.md).
 * **Security:** AI off by default, read-only Google scopes, OAuth 2.0 (no passwords shared), credentials encrypted in n8n, secrets only in `.env`, HTTPS, basic auth in front of the editor, least-privilege database role, and redaction of tokens in logs.
 
 ## Quick start
@@ -47,7 +48,7 @@ Example with AI enabled:
 ```bash
 git clone https://github.com/aswanberenicesg/aswan-berenice-project.git && cd aswan-berenice-project
 scripts/init-env.sh            # creates .env and generates internal secrets
-nano .env                      # domain, Telegram token, Google OAuth client, OpenAI key, admin hash
+nano .env                      # domain, Telegram token, Google OAuth client, admin hash (AI key optional)
 docker compose up -d
 ```
 Then connect Google in the n8n editor and set your Telegram id. See the **[activation checklist](#activation-checklist)**.
@@ -63,8 +64,9 @@ Then connect Google in the n8n editor and set your Telegram id. See the **[activ
 | [docs/deployment.md](docs/deployment.md) | VPS, firewall, DNS/HTTPS, reboot behaviour, security checklist |
 | [docs/backup-recovery.md](docs/backup-recovery.md) | Backup, encrypted backups, restore, recovery tools |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Common problems and fixes |
-| [docs/privacy.md](docs/privacy.md) | Exactly what is sent to OpenAI and Telegram, and what is stored |
-| [docs/limitations.md](docs/limitations.md) | What the Google, Telegram and OpenAI APIs can and cannot provide |
+| [docs/ai-providers.md](docs/ai-providers.md) | Gemini or OpenAI: setup, switching, models, cost control, troubleshooting |
+| [docs/privacy.md](docs/privacy.md) | Exactly what is sent to the AI provider and Telegram, and what is stored |
+| [docs/limitations.md](docs/limitations.md) | What the Google, Telegram and AI provider APIs can and cannot provide |
 | [reports/test-report.md](reports/test-report.md) | What was tested, how, and what still needs real credentials |
 
 ## Repository layout
@@ -91,9 +93,9 @@ npm ci
 npm test               # unit tests + workflow checks
 npm run test:db        # tests against real PostgreSQL (see tests/db/db.test.js)
 npm run scan:secrets   # secret scan over tracked files and the full Git history
-npm run test:e2e       # full Docker stack: real n8n + PostgreSQL, mocked Google/OpenAI/Telegram
+npm run test:e2e       # full Docker stack: real n8n + PostgreSQL, mocked Google/Gemini/OpenAI/Telegram
 ```
-Results and scope are in [reports/test-report.md](reports/test-report.md). **The real Google, OpenAI and Telegram integrations have not been tested with real credentials yet.** They need your accounts (see the checklist below).
+Results and scope are in [reports/test-report.md](reports/test-report.md). **The real Google, Gemini, OpenAI and Telegram integrations have not been tested with real credentials yet.** They need your accounts (see the checklist below).
 
 ## Activation checklist
 
@@ -103,7 +105,7 @@ Everything that does not need your accounts is built and tested. To go live:
 2. [ ] **`.env`:** run `scripts/init-env.sh`, then set `ADMIN_BASIC_AUTH_USER` and `ADMIN_BASIC_AUTH_HASH`
 3. [ ] **Telegram:** create the bot with @BotFather → `TELEGRAM_BOT_TOKEN` ([telegram-setup.md](docs/telegram-setup.md))
 4. [ ] **Google Cloud:** project, Gmail API and Drive API enabled, consent screen **In production or Internal** (in *Testing*, Google expires the sign-in after 7 days, see [google-oauth.md](docs/google-oauth.md#testing-vs-production)), Web OAuth client with redirect `https://<domain>/rest/oauth2-credential/callback` → `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` ([google-oauth.md](docs/google-oauth.md))
-5. [ ] **OpenAI (optional, off by default):** read [privacy.md](docs/privacy.md) first. To enable: API key with billing → `OPENAI_API_KEY`, then `AI_ENABLED=true`. Confirm `OPENAI_MODEL` is available on your account.
+5. [ ] **AI summaries (optional, off by default):** read [privacy.md](docs/privacy.md) first. To enable, pick one provider ([ai-providers.md](docs/ai-providers.md)): `AI_PROVIDER=gemini` with `GEMINI_API_KEY` from a **paid-tier** Google AI Studio project, or `AI_PROVIDER=openai` with `OPENAI_API_KEY`. Then `AI_ENABLED=true`. Only the selected key is needed.
 6. [ ] `docker compose up -d`, then check `docker compose ps`
 7. [ ] Send `/start` to the bot, put the id it shows in `TELEGRAM_OWNER_ID`, then `docker compose up -d`
 8. [ ] Open `https://<domain>/`, create the n8n owner account and enable 2FA, then Credentials → **Aswan Google OAuth2** → **Sign in with Google**

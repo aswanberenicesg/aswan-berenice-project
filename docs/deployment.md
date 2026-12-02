@@ -84,6 +84,12 @@ curl -s -o /dev/null -w "%{http_code}\n" https://<N8N_DOMAIN>/webhook-test/x # 4
 
 **8. Reboot test.** `sudo reboot`. Once the server is back, `docker compose ps` shows everything running and `/status` answers.
 
+**9. AI provider (only if you enabled AI).** Not tested with a real key before delivery; do this once:
+* `/status` shows AI on with the provider you chose (Google Gemini or OpenAI).
+* Send yourself a test email with a short request and a deadline, and an attachment. The notification shows "ملخص آلي" with actions and the deadline. If it shows "الملخص الذكي غير متاح", read the reason as described in [ai-providers.md § Troubleshooting](ai-providers.md#troubleshooting).
+* In the provider console (Google AI Studio usage, or the OpenAI usage page) one request appears for that email, and none at the other provider.
+* To switch provider: change `AI_PROVIDER`, set that key, `docker compose up -d`, and repeat the test email.
+
 Then do the live checks in the README's [activation checklist](../README.md#activation-checklist) (test email, Drive operations, daily summary).
 
 ## 7. Backups
@@ -102,7 +108,7 @@ Copy backups off the server (another provider, encrypted). A backup on the same 
 - [ ] Strong basic-auth password, plus a strong n8n owner password, and n8n 2FA enabled (Settings → Personal → MFA)
 - [ ] `TELEGRAM_OWNER_ID` set
 - [ ] Google app published (or Internal), so refresh tokens do not expire after 7 days
-- [ ] `AI_ENABLED` decided deliberately after reading [privacy.md](privacy.md) (default off)
+- [ ] `AI_ENABLED` decided deliberately after reading [privacy.md](privacy.md) (default off). If on: exactly one `AI_PROVIDER`, only that key set, Gemini on a paid-tier project, and a budget alert at the provider
 - [ ] All 8 activation checks above pass
 - [ ] `npm run scan:secrets` is clean before any push of local changes
 - [ ] Firewall enabled, SSH key-only

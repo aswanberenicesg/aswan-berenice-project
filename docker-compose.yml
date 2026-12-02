@@ -80,9 +80,12 @@ services:
       MIGRATIONS_DIR: /migrations
       TELEGRAM_OWNER_ID: ${TELEGRAM_OWNER_ID:-}
       ASWAN_TIMEZONE: ${ASWAN_TIMEZONE:-Africa/Cairo}
-      OPENAI_MODEL: ${OPENAI_MODEL:-}
       AI_ENABLED: ${AI_ENABLED:-false}
+      AI_PROVIDER: ${AI_PROVIDER:-gemini}
+      GEMINI_MODEL: ${GEMINI_MODEL:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-}
       # Only "true" or empty: tells migrate whether a key exists without passing the key itself.
+      GEMINI_API_KEY_CONFIGURED: ${GEMINI_API_KEY:+true}
       OPENAI_API_KEY_CONFIGURED: ${OPENAI_API_KEY:+true}
       GMAIL_START_FROM: ${GMAIL_START_FROM:-}
       DAILY_SUMMARY_HOUR: ${DAILY_SUMMARY_HOUR:-}
@@ -107,6 +110,7 @@ services:
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_API_BASE: ${TELEGRAM_API_BASE:-https://api.telegram.org}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GOOGLE_OAUTH_CLIENT_ID: ${GOOGLE_OAUTH_CLIENT_ID:-}
       GOOGLE_OAUTH_CLIENT_SECRET: ${GOOGLE_OAUTH_CLIENT_SECRET:-}
       GOOGLE_CREDENTIAL_RESET: ${GOOGLE_CREDENTIAL_RESET:-false}

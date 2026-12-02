@@ -1,6 +1,6 @@
 'use strict';
 /**
- * Local stand-in for the Gmail API, Google Drive API, OpenAI API and Telegram Bot API, used only by
+ * Local stand-in for the Gmail API, Google Drive API, Gemini API, OpenAI API and Telegram Bot API, used only by
  * the end-to-end test. It implements the request/response shapes the workflows rely on (including
  * pagination, history expiry, change tokens and error modes) and records everything it receives.
  * It is NOT proof that the real Google/OpenAI/Telegram integrations work; see reports/test-report.md.
@@ -17,7 +17,8 @@ function reset() {
   S = {
     gmail: { historyId: 1000, history: [], messages: {}, expiredBefore: 0, mode: 'ok' },
     drive: { changes: [], files: {}, mode: 'ok' },
-    openai: { mode: 'ok', calls: 0 },
+    openai: { mode: 'ok', calls: 0, bodies: [] },
+    gemini: { mode: 'ok', calls: 0, bodies: [], paths: [] },
     telegram: { sent: [], answered: [], webhook: null, mode: 'ok', failNext: 0, nextId: 1 },
     requests: [],
   };
@@ -117,16 +118,13 @@ function driveApi(req, res, url, path) {
   return send(res, 404, { error: { message: `unknown drive path ${path}` } });
 }
 
-// ------------------------------------------------------------------ OpenAI
-function openai(req, res, body) {
-  S.openai.calls++;
-  if (req.headers.authorization !== 'Bearer sk-e2e-test') return send(res, 401, { error: { code: 'invalid_api_key', message: 'Incorrect API key' } });
-  if (S.openai.mode === 'fail') return send(res, 503, { error: { type: 'server_error', message: 'overloaded' } });
-  if (!body.response_format || body.response_format.type !== 'json_schema') return send(res, 400, { error: { message: 'schema required' } });
-  const user = (body.messages || []).find((m) => m.role === 'user').content;
+// ------------------------------------------------------------------ AI providers
+// Both providers return the same deterministic summary for the same email, so tests can switch
+// providers without changing expectations.
+function fakeSummary(user) {
   const subject = (user.match(/Subject: (.*)/) || [])[1] || '';
   const deadline = /before|قبل/i.test(user);
-  const summary = {
+  return {
     main_topic: `موضوع: ${subject}`,
     summary: `ملخص آلي للرسالة بعنوان «${subject}».`,
     important_info: [],
@@ -137,7 +135,44 @@ function openai(req, res, body) {
     requires_response: deadline,
     importance: deadline ? 'high' : 'normal',
   };
-  return send(res, 200, { id: 'cmpl-e2e', object: 'chat.completion', choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(summary) }, finish_reason: 'stop' }] });
+}
+const QUOTA_MSG = 'You exceeded your current quota, please check your plan and billing details.';
+function keep(list, body) { list.push(JSON.stringify(body)); if (list.length > 50) list.shift(); }
+
+function openai(req, res, body) {
+  const o = S.openai;
+  o.calls++;
+  keep(o.bodies, body);
+  if (req.headers.authorization !== 'Bearer sk-e2e-test' || o.mode === 'auth') return send(res, 401, { error: { code: 'invalid_api_key', type: 'invalid_request_error', message: 'Incorrect API key provided' } });
+  if (o.mode === 'fail') return send(res, 503, { error: { type: 'server_error', message: 'overloaded' } });
+  if (o.mode === 'rate_limit') return send(res, 429, { error: { code: 'rate_limit_exceeded', type: 'requests', message: 'Rate limit reached for requests' } });
+  if (o.mode === 'quota') return send(res, 429, { error: { code: 'insufficient_quota', type: 'insufficient_quota', message: QUOTA_MSG } });
+  if (!body.response_format || body.response_format.type !== 'json_schema') return send(res, 400, { error: { message: 'schema required' } });
+  if (body.max_tokens !== undefined || body.temperature !== undefined) return send(res, 400, { error: { message: 'unsupported parameter for this model' } });
+  const choice = (content) => send(res, 200, { id: 'cmpl-e2e', object: 'chat.completion', choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }] });
+  if (o.mode === 'invalid') return choice('{not json');
+  if (o.mode === 'empty') return send(res, 200, { id: 'cmpl-e2e', object: 'chat.completion', choices: [] });
+  const user = (body.messages || []).find((m) => m.role === 'user').content;
+  return choice(JSON.stringify(fakeSummary(user)));
+}
+
+function gemini(req, res, path, body) {
+  const g = S.gemini;
+  g.calls++;
+  keep(g.bodies, body);
+  g.paths.push(path);
+  const err = (code, status, message, reason) => send(res, code, { error: { code, message, status, details: reason ? [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason }] : [] } });
+  if (!/^\/v1beta\/models\/[A-Za-z0-9._-]+:generateContent$/.test(path)) return err(404, 'NOT_FOUND', 'model not found');
+  if (req.headers['x-goog-api-key'] !== 'gemini-e2e-test-key' || g.mode === 'auth') return err(400, 'INVALID_ARGUMENT', 'API key not valid. Please pass a valid API key.', 'API_KEY_INVALID');
+  if (g.mode === 'fail') return err(503, 'UNAVAILABLE', 'The model is overloaded. Please try again later.');
+  if (g.mode === 'rate_limit') return err(429, 'RESOURCE_EXHAUSTED', 'Resource has been exhausted (e.g. check quota).');
+  if (g.mode === 'quota') return err(429, 'RESOURCE_EXHAUSTED', QUOTA_MSG);
+  if (!body.generationConfig || body.generationConfig.responseMimeType !== 'application/json') return err(400, 'INVALID_ARGUMENT', 'JSON output required');
+  const reply = (text) => send(res, 200, { candidates: [{ index: 0, finishReason: 'STOP', content: { role: 'model', parts: [{ text }] } }], usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 } });
+  if (g.mode === 'invalid') return reply('{not json');
+  if (g.mode === 'empty') return send(res, 200, { candidates: [] });
+  const user = body.contents[0].parts[0].text;
+  return reply(JSON.stringify(fakeSummary(user)));
 }
 
 // ------------------------------------------------------------------ Telegram
@@ -186,6 +221,7 @@ async function control(req, res, path, body) {
     return send(res, 200, { token: S.drive.changes.length + 1 });
   }
   if (path === '/__control/openai/mode') { S.openai.mode = body.mode; return send(res, 200, { ok: true }); }
+  if (path === '/__control/gemini/mode') { S.gemini.mode = body.mode; return send(res, 200, { ok: true }); }
   if (path === '/__control/telegram/fail') { S.telegram.failNext = body.count || 1; return send(res, 200, { ok: true }); }
   return send(res, 404, { error: 'unknown control path' });
 }
@@ -204,6 +240,7 @@ const server = http.createServer(async (req, res) => {
       if (p.startsWith('/drive/')) return driveApi(req, res, url, p);
     }
     if (path === '/openai/v1/chat/completions') return openai(req, res, body);
+    if (path.startsWith('/gemini/')) return gemini(req, res, decodeURIComponent(path.slice('/gemini'.length)), body);
     if (path.startsWith('/telegram/')) return telegram(req, res, path.slice('/telegram'.length), body);
     if (path === '/health') return send(res, 200, { ok: true });
     return send(res, 404, { error: `no route ${path}` });

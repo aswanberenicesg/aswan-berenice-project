@@ -165,6 +165,26 @@ for (const rule of scan.RULES) {
   });
 }
 
+test('Gemini keys: GEMINI_API_KEY assignments and AIza keys are detected and masked', () => {
+  const name = ['GEMINI', 'API', 'KEY'].join('_');
+  const plain = rand(30);
+  const google = `AIza${rand(35)}`;
+  for (const [text, secret, rule] of [[`${name}=${plain}`, plain, 'secret-assignment'], [`${name}: "${plain}"`, plain, 'secret-assignment'],
+    [`${name}=${google}`, google, 'google-api-key'], [`x-goog-api-key: ${google}`, google, 'google-api-key']]) {
+    const f = findings(`${text}\n`, '.env');
+    const hit = f.find((x) => x.rule === rule);
+    assert.ok(hit, `${rule} detected in: ${text.split(/[=:]/)[0]}`);
+    for (const x of f) assert.ok(!x.preview.includes(secret.slice(3, 15)), 'masked');
+  }
+});
+
+test('an empty KEY= is not read together with the next line (no cross-line false positive)', () => {
+  const lines = ['GEMINI_API_KEY=', 'GEMINI_MODEL=', 'OPENAI_API_KEY=', 'OPENAI_MODEL=gpt-x'].join('\n');
+  assert.deepEqual(findings(lines, '.env.example'), []);
+  const real = rand(30);
+  assert.ok(findings(['OPENAI_API_KEY=', 'GEMINI_API_KEY=' + real, ''].join('\n')).some((x) => x.rule === 'secret-assignment' && x.line === 2));
+});
+
 test('rules do not fire on ordinary text', () => {
   const benign = [
     'see https://console.cloud.google.com/apis/credentials for the client id',

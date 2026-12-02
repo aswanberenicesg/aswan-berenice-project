@@ -78,7 +78,9 @@ function status(s, tz) {
   lines.push(line('Google Drive', d));
   const ai = s.ai || {};
   const aiOk = ai.enabled && ai.last_status !== 'unavailable';
-  lines.push(`${ai.enabled ? statusIcon(aiOk) : '⚪'} <b>الذكاء الاصطناعي:</b> ${!ai.enabled ? 'معطل' : ai.last_status ? (aiOk ? 'يعمل' : 'غير متاح حاليًا (تُرسل الإشعارات بمقتطف قصير)') : 'لم يُستخدم بعد'}`);
+  const providerName = { gemini: 'Google Gemini', openai: 'OpenAI' }[ai.provider] || '';
+  const aiState = !ai.enabled ? 'معطل' : ai.last_status ? (aiOk ? 'يعمل' : 'غير متاح حاليًا (تُرسل الإشعارات بمقتطف قصير)') : 'لم يُستخدم بعد';
+  lines.push(`${ai.enabled ? statusIcon(aiOk) : '⚪'} <b>الذكاء الاصطناعي:</b> ${aiState}${ai.enabled && providerName ? ` (${providerName})` : ''}`);
   lines.push(`🟢 <b>قاعدة البيانات:</b> متصلة`);
   const q = s.queue || {};
   const backlog = (q.gmail_pending || 0) + (q.drive_pending || 0) + (q.deliveries_failed || 0);
